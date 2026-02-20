@@ -1,0 +1,82 @@
+*-----------------------------------------------------------------------
+*
+* Program Name             : ZFI_IC_CASH_APP
+* Creation Date(MM/DD/YYYY): 01/12/2026
+* Author's Name (& User id): Fayez Kazi (KAZIF)
+* Program Title            : Non-Netting IC Customer Cash Application
+* Technical Specification  : SPEC-63052
+*-----------------------------------------------------------------------
+* Description:
+*-----------------------------------------------------------------------
+* Program for Non-netting IC cash application to identify the relevant
+* AR invoice and identify the bank payment item and then auto clear them.
+*-----------------------------------------------------------------------
+* Change Log
+*-----------------------------------------------------------------------
+*&---------------------------------------------------------------------*
+*& Report ZFI_IC_CASH_APP
+*&---------------------------------------------------------------------*
+*&
+*&---------------------------------------------------------------------*
+REPORT zfi_ic_cash_app NO STANDARD PAGE HEADING.
+
+"DATA Declaration
+INCLUDE zfi_ic_cash_app_top.
+
+"Selection Screen
+INCLUDE zfi_ic_cash_app_sel.
+
+"Class Definition and Implementation
+INCLUDE zfi_ic_cash_app_cls.
+
+
+
+INITIALIZATION.
+
+  g_variant-report = sy-repid.
+
+  DATA(lo_handler) = NEW lcl_handler( ).
+
+  lo_handler->set_default_values( ).
+
+AT SELECTION-SCREEN OUTPUT.
+  "Selection Screen display
+  lo_handler->selection_screen_output( ).
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR s_blart-low.
+  "Value Help for Payment Document Type
+  lo_handler->value_help_blart( ).
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_path1.
+  "Value for PC File Download
+  lo_handler->f4_save_path_pc( ).
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_path2.
+  "Value help for Application File Path
+  lo_handler->f4_save_path_app( ).
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_var.
+  "Value Help for Variant
+  lo_handler->value_help_variant( ).
+
+AT SELECTION-SCREEN ON s_lifnr.
+  "Check the Supplier Value
+  lo_handler->check_lifnr( ).
+
+AT SELECTION-SCREEN ON s_kunnr.
+  "Check the Customer Value
+  lo_handler->check_kunnr( ).
+
+AT SELECTION-SCREEN ON s_blart.
+  "Check the Payment Doc Type
+  lo_handler->check_blart( ).
+
+START-OF-SELECTION.
+  "Fetch Data (AP,AR and EBS)
+  lo_handler->get_data( ).
+
+END-OF-SELECTION.
+  "Prepare the Final Output, Display, Email Send, File Download
+  lo_handler->output_result( ).
+
+  INCLUDE zfi_ic_cash_app_mod.

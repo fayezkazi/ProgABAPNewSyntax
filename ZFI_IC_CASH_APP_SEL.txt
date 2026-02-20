@@ -1,0 +1,47 @@
+*-----------------------------------------------------------------------
+*
+* Program Name             : ZFI_IC_CASH_APP
+* Creation Date(MM/DD/YYYY): 01/12/2026
+* Author's Name (& User id): Fayez Kazi (KAZIF)
+* Program Title            : Non-Netting IC Customer Cash Application
+* Technical Specification  : SPEC-63052
+*-----------------------------------------------------------------------
+* Description:
+*-----------------------------------------------------------------------
+* Program for Non-netting IC cash application to identify the relevant
+* AR invoice and identify the bank payment item and then auto clear them.
+*-----------------------------------------------------------------------
+* Change Log
+*-----------------------------------------------------------------------
+*&---------------------------------------------------------------------*
+*& Include          ZFI_IC_CASH_APP_SEL
+*&---------------------------------------------------------------------*
+
+SELECTION-SCREEN: BEGIN OF BLOCK b1 WITH FRAME TITLE TEXT-001.
+  SELECT-OPTIONS: s_apcc FOR lv_bukrs OBLIGATORY,
+                  s_belnr FOR lv_belnr,
+                  s_lifnr FOR lv_lifnr,
+                  s_budat FOR lv_budat OBLIGATORY,
+                  s_blart FOR lv_blart NO INTERVALS,
+                  s_arcc  FOR lv_bukrs,
+                  s_horz  FOR lv_horz NO INTERVALS NO-EXTENSION DEFAULT '2',
+                  s_kunnr FOR lv_kunnr,  "DEFAULT 'Z9*',
+                  s_hkont FOR lv_hkont.
+SELECTION-SCREEN: END OF BLOCK b1.
+SELECTION-SCREEN: BEGIN OF BLOCK b2 WITH FRAME TITLE TEXT-002.
+  PARAMETERS: cb_mode AS CHECKBOX USER-COMMAND cbm DEFAULT 'X'.
+SELECTION-SCREEN: END OF BLOCK b2.
+SELECTION-SCREEN: BEGIN OF BLOCK b3 WITH FRAME TITLE TEXT-003.
+  PARAMETERS: cb_alv AS CHECKBOX USER-COMMAND cba DEFAULT 'X'.
+  PARAMETERS: cb_file AS CHECKBOX MODIF ID fld USER-COMMAND cbf DEFAULT ''.
+  PARAMETERS: rb_pc RADIOBUTTON GROUP rb MODIF ID rpc USER-COMMAND uc DEFAULT 'X'.
+  PARAMETERS: p_path1 TYPE localfile MODIF ID pc.
+  PARAMETERS: rb_af RADIOBUTTON GROUP rb MODIF ID raf.
+  PARAMETERS: p_path2 TYPE localfile MODIF ID af .
+
+  PARAMETERS: cb_of AS CHECKBOX MODIF ID cbe USER-COMMAND eof DEFAULT ''.
+  SELECT-OPTIONS: s_email FOR lv_email MODIF ID eml NO INTERVALS.
+SELECTION-SCREEN: END OF BLOCK b3.
+SELECTION-SCREEN: BEGIN OF BLOCK b4 WITH FRAME TITLE TEXT-004.
+  PARAMETERS: p_var TYPE disvariant.
+SELECTION-SCREEN: END OF BLOCK b4.

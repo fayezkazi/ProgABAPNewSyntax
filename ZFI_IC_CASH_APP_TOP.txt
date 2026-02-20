@@ -1,0 +1,368 @@
+*-----------------------------------------------------------------------
+*
+* Program Name             : ZFI_IC_CASH_APP
+* Creation Date(MM/DD/YYYY): 01/12/2026
+* Author's Name (& User id): Fayez Kazi (KAZIF)
+* Program Title            : Non-Netting IC Customer Cash Application
+* Technical Specification  : SPEC-63052
+*-----------------------------------------------------------------------
+* Description:
+*-----------------------------------------------------------------------
+* Program for Non-netting IC cash application to identify the relevant
+* AR invoice and identify the bank payment item and then auto clear them.
+*-----------------------------------------------------------------------
+* Change Log
+*-----------------------------------------------------------------------
+*&---------------------------------------------------------------------*
+*& Include          ZFI_IC_CASH_APP_TOP
+*&---------------------------------------------------------------------*
+
+TYPES: BEGIN OF ty_apdata,
+         sourceledger                TYPE acdoca-rldnr,
+         companycode                 TYPE acdoca-rbukrs,
+         fiscalyear                  TYPE acdoca-gjahr,
+         accountingdocument          TYPE acdoca-belnr,
+         supplier                    TYPE acdoca-lifnr,
+         partnercompany              TYPE acdoca-rassc,
+         clearingaccountingdocument  TYPE acdoca-augbl,
+         clearingdocfiscalyear       TYPE acdoca-auggj,
+         clearingdate                TYPE acdoca-augdt,
+         xblnr                       TYPE bkpf-xblnr,
+         bktxt                       TYPE bkpf-bktxt,
+         arcc                        TYPE bkpf-bukrs,
+         transactioncurrency         TYPE acdoca-rwcur,
+         amountintransactioncurrency TYPE acdoca-wsl,
+         companycodecurrency         TYPE acdoca-rhcur,
+         amountincompanycodecurrency TYPE acdoca-hsl,
+         postingdate                 TYPE acdoca-budat,
+         documentdate                TYPE acdoca-bldat,
+         accountingdocumenttype      TYPE acdoca-blart,
+         documentitemtext            TYPE acdoca-sgtxt,
+         reference                   TYPE acdoca-belnr,
+         runon                       TYPE reguh-laufd,
+         id_identification           TYPE reguh-laufi,
+         bankn_gl                    TYPE hkont,
+         numapinv                    TYPE numc3,
+       END OF ty_apdata,
+       tt_apdata TYPE STANDARD TABLE OF ty_apdata WITH DEFAULT KEY.
+
+TYPES: BEGIN OF ty_paydata,
+         rldnr    TYPE acdoca-rldnr,
+         rbukrs   TYPE acdoca-rbukrs,
+         belnr    TYPE acdoca-belnr,
+         gjahr    TYPE acdoca-gjahr,
+         blart    TYPE acdoca-blart,
+         bvorg    TYPE bkpf-bvorg,
+         budat    TYPE acdoca-budat,
+         rwcur    TYPE acdoca-rwcur,
+         wsl      TYPE acdoca-wsl,
+         rhcur    TYPE acdoca-rhcur,
+         hsl      TYPE acdoca-hsl,
+         rebzg    TYPE acdoca-rebzg, "Invoice Reference
+         xblnr    TYPE bkpf-xblnr,
+         bktxt    TYPE bkpf-bktxt,
+         xref1_hd TYPE bkpf-xref1_hd,
+         arcc     TYPE acdoca-rbukrs,
+         apccpob  TYPE acdoca-rbukrs,
+         arccpob  TYPE acdoca-rbukrs,
+         laufd    TYPE reguh-laufd,
+         laufi    TYPE reguh-laufi,
+         bankn    TYPE t012k-bankn,
+         hkont    TYPE t012k-hkont,
+       END OF ty_paydata.
+
+TYPES: tt_paydata TYPE SORTED TABLE OF ty_paydata
+                         WITH NON-UNIQUE KEY primary_key COMPONENTS rbukrs belnr gjahr
+                         WITH NON-UNIQUE SORTED KEY by_blart COMPONENTS blart.
+
+TYPES: BEGIN OF ty_reguh,
+         laufd   TYPE reguh-laufd,
+         laufi   TYPE reguh-laufi,
+         bukrs   TYPE reguh-zbukr,
+         belnr   TYPE reguh-vblnr,
+         budat   TYPE reguh-zaldt,
+         zvbukrs TYPE bkpf-bukrs,
+         zvbelnr TYPE bkpf-belnr,
+         bankn   TYPE t012k-bankn,
+       END OF ty_reguh,
+       tt_reguh TYPE STANDARD TABLE OF ty_reguh WITH DEFAULT KEY.
+
+TYPES: BEGIN OF ty_kz_paydata,
+         reqno TYPE zfi_cbp_header-reqno,
+         bukrs TYPE acdoca-rbukrs,
+         belnr TYPE acdoca-belnr,
+         gjahr TYPE acdoca-gjahr,
+         budat TYPE acdoca-budat,
+         bktxt TYPE bkpf-bktxt,
+         bankn TYPE t012k-bankn,
+         hkont TYPE hkont,
+       END OF ty_kz_paydata,
+       tt_kz_paydata TYPE STANDARD TABLE OF ty_kz_paydata WITH DEFAULT KEY.
+
+TYPES: BEGIN OF ty_cbp_header,
+         reqno TYPE zfi_reqno,
+         bukrs TYPE bukrs,
+         belnr TYPE belnr,
+         budat TYPE budat,
+         bankn TYPE bankn,
+       END OF ty_cbp_header,
+       tt_cbp_header TYPE STANDARD TABLE OF ty_cbp_header WITH DEFAULT KEY.
+
+
+TYPES: BEGIN OF ty_ardata,
+         companycode                 TYPE acdoca-rbukrs,
+         accountingdocument          TYPE acdoca-belnr,
+         fiscalyear                  TYPE acdoca-gjahr,
+         partnercompany              TYPE acdoca-rassc,
+         accountingdocumenttype      TYPE acdoca-blart,
+         customer                    TYPE acdoca-kunnr,
+         transactioncurrency         TYPE acdoca-rwcur,
+         amountintransactioncurrency TYPE acdoca-wsl,
+         companycodecurrency         TYPE acdoca-rhcur,
+         amountincompanycodecurrency TYPE acdoca-hsl,
+         documentitemtext            TYPE acdoca-sgtxt,
+         assignmentreference         TYPE acdoca-zuonr,
+         clearingaccountingdocument  TYPE acdoca-augbl,
+         clearingdocfiscalyear       TYPE acdoca-auggj,
+         clearingdate                TYPE acdoca-augdt,
+         xblnr                       TYPE bkpf-xblnr,
+         appaymentccode              TYPE acdoca-rbukrs,
+         appaymentdocument           TYPE acdoca-belnr,
+         appaymentyear               TYPE acdoca-gjahr,
+         appaymenttc                 TYPE acdoca-rwcur,
+         appaymentcc                 TYPE acdoca-rhcur,
+         totalamountperpaytc         TYPE acdoca-wsl,
+         totalamountperpaycc         TYPE acdoca-hsl,
+         numarinv                    TYPE numc3,
+       END OF ty_ardata,
+       tt_ardata TYPE STANDARD TABLE OF ty_ardata WITH DEFAULT KEY.
+
+TYPES: BEGIN OF ty_ebsdata,
+         companycode                 TYPE acdoca-rbukrs,
+         accountingdocument          TYPE acdoca-belnr,
+         fiscalyear                  TYPE acdoca-gjahr,
+         accountingdocumenttype      TYPE acdoca-blart,
+         postingdate                 TYPE acdoca-budat,
+         documentdate                TYPE acdoca-bldat,
+         glaccount                   TYPE acdoca-racct,
+         debitcreditcode             TYPE acdoca-drcrk,
+         assignmentreference         TYPE acdoca-zuonr,
+         offsettingaccount           TYPE acdoca-gkont,
+         transactioncurrency         TYPE acdoca-rwcur,
+         amountintransactioncurrency TYPE acdoca-wsl,
+         companycodecurrency         TYPE acdoca-rhcur,
+         amountincompanycodecurrency TYPE acdoca-hsl,
+         documentitemtext            TYPE acdoca-sgtxt,
+         appaymentccode              TYPE acdoca-rbukrs,
+         appaymentdocument           TYPE acdoca-belnr,
+         apinvref                    TYPE bkpf-xblnr,
+         used                        TYPE flag, "Flag to determine is the EBS already Consumed
+       END OF ty_ebsdata,
+       tt_ebsdata TYPE STANDARD TABLE OF ty_ebsdata WITH DEFAULT KEY.
+
+TYPES: BEGIN OF ty_apdata_sum,
+         sourceledger                TYPE acdoca-rldnr,
+         companycode                 TYPE acdoca-rbukrs,
+         fiscalyear                  TYPE acdoca-gjahr,
+         accountingdocument          TYPE acdoca-belnr,
+         accountingdocumentitem      TYPE acdoca-buzei,
+         glaccount                   TYPE acdoca-racct,
+         transactioncurrency         TYPE acdoca-rwcur,
+         amountintransactioncurrency TYPE acdoca-wsl,
+         companycodecurrency         TYPE acdoca-rhcur,
+         amountincompanycodecurrency TYPE acdoca-hsl,
+       END OF ty_apdata_sum.
+
+TYPES: BEGIN OF ty_ar_appayment_sum,
+         appaymentccode      TYPE acdoca-rbukrs,
+         appaymentdocument   TYPE acdoca-belnr,
+         appaymentyear       TYPE acdoca-gjahr,
+         appaymenttc         TYPE acdoca-rwcur,
+         appaymentcc         TYPE acdoca-rhcur,
+         totalamountperpaytc TYPE acdoca-wsl,
+         totalamountperpaycc TYPE acdoca-hsl,
+         numarinv            TYPE numc3,
+       END OF ty_ar_appayment_sum,
+       tt_ar_appayment_sum TYPE STANDARD TABLE OF ty_ar_appayment_sum WITH DEFAULT KEY.
+
+TYPES: BEGIN OF ty_febre,
+         kukey             TYPE kukey_eb,
+         esnum             TYPE esnum_eb,
+         rsnum             TYPE rsnum_eb,
+         vwezw             TYPE vwezw_eb,
+         appaymentdocument TYPE belnr_d,
+         appaymentccode    TYPE bukrs,
+         apinvref          TYPE xblnr,
+         match             TYPE flag,
+       END OF ty_febre,
+       tt_febre TYPE STANDARD TABLE OF ty_febre WITH DEFAULT KEY.
+
+TYPES: BEGIN OF ty_amounts,
+         pyamountintransactioncurrency  TYPE char30,
+         pyamountincompanycodecurrency  TYPE char30,
+         apamountintransactioncurrency  TYPE char30,
+         aramountintransactioncurrency  TYPE char30,
+         apamountincompanycodecurrency  TYPE char30,
+         aramountincompanycodecurrency  TYPE char30,
+         ebsamountintransactioncurrency TYPE char30,
+         ebsamountincompanycodecurrency TYPE char30,
+       END OF ty_amounts.
+
+TYPES: BEGIN OF ty_opendoc_ardocs,
+         customer           TYPE acdoca-kunnr,
+         accountingdocument TYPE acdoca-belnr,
+       END OF ty_opendoc_ardocs,
+       tt_opendoc_ardocs TYPE TABLE OF ty_opendoc_ardocs WITH DEFAULT KEY.
+TYPES: BEGIN OF ty_opendoc,
+         companycode           TYPE acdoca-rbukrs,
+         ebscompanycode        TYPE acdoca-rbukrs,
+         paymentdocument       TYPE acdoca-belnr,
+         transactioncurrency   TYPE acdoca-rhcur,
+         ebsaccountingdocument TYPE acdoca-belnr,
+         ebsglaccount          TYPE acdoca-racct,
+         cleardoc              TYPE char200,
+         msgty                 TYPE symsgty,
+         ardocs                TYPE tt_opendoc_ardocs,
+       END OF ty_opendoc,
+       tt_opendoc TYPE TABLE OF ty_opendoc.
+
+TYPES: BEGIN OF ty_output,
+         sel                            TYPE char1,         "Select
+         paymentccode                   TYPE acdoca-rbukrs, "AP Payment Company Code
+         paymentdocument                TYPE acdoca-augbl,  "AP Payment document number
+         paymentfiscalyear              TYPE acdoca-gjahr,  "AP Payment Fiscal Year
+         pyaccountingdocumenttype       TYPE acdoca-blart,  "AP Payment -Doc. Type
+         pycrosscompno                  TYPE bkpf-bvorg,    "AP Payment Cross-Comp No.
+         paymentpostingdate             TYPE acdoca-budat,  "AP Payment Posting Date
+         numapinv                       TYPE numc3,         "AP-Payment Total Number of AP Invoice
+         numarinv                       TYPE numc3,         "AP-Payment Total Number of AR Invoice
+         apcompanycode                  TYPE acdoca-rbukrs, "AP Company Code
+         aptradingpartner               TYPE acdoca-rassc,  "AP -Trading Partner No.
+         supplier                       TYPE acdoca-lifnr,  "Supplier
+         runon                          TYPE reguh-laufd,   "Run On
+         id_identification              TYPE reguh-laufi,   "ID Identification
+         pytransactioncurrency          TYPE acdoca-rwcur,  "AP Payment-Transaction Crcy
+         pyamountintransactioncurrency  TYPE acdoca-wsl,    "AP Payment-Trans. Curr. Amount
+         pycompanycodecurrency          TYPE acdoca-rhcur,  "AP Payment Local Currency
+         pyamountincompanycodecurrency  TYPE acdoca-hsl,    "AP Payment-Loc. Curr. Amount
+         apaccountingdocumenttype       TYPE acdoca-blart,  "AP Invoice -Doc. Type
+         apfiscalyear                   TYPE acdoca-gjahr,  "AP Invoice-Year
+         apaccountingdocument           TYPE acdoca-belnr,  "AP Invoice-DocumentNo
+         apreference                    TYPE bkpf-xblnr,    "Reference
+         aptransactioncurrency          TYPE acdoca-rwcur,  "AP Invoice-Transaction Crcy
+         apamountintransactioncurrency  TYPE acdoca-wsl,    "AP Invoice-Trans. Curr. Amount
+         apcompanycodecurrency          TYPE acdoca-rhcur,  "AP Invoice-Local Currency
+         apamountincompanycodecurrency  TYPE acdoca-hsl,    "AP Invoice-Loc. Curr. Amount
+         apdocumentitemtext             TYPE acdoca-sgtxt,  "AP Invoice-Text
+         appostingdate                  TYPE acdoca-budat,  "AP Invoice-Posting Date
+         apdocumentdate                 TYPE acdoca-bldat,  "AP Invoice-Document Date
+         arcompanycode                  TYPE acdoca-rbukrs, "AR Company Code
+         artradingpartner               TYPE acdoca-rassc,  "AR-Trading Partner No.
+         customer                       TYPE acdoca-kunnr,  "Customer
+         araccountingdocumenttype       TYPE acdoca-blart,  "AR Invoice -Doc. Type
+         arfiscalyear                   TYPE acdoca-gjahr,  "AR Invoice-Year
+         araccountingdocument           TYPE acdoca-belnr,  "AR Invoice-DocumentNo
+         artransactioncurrency          TYPE acdoca-rwcur,  "AR Invoice-Transaction Crcy
+         aramountintransactioncurrency  TYPE acdoca-wsl,    "AR Invoice-Trans. Curr. Amount
+         arcompanycodecurrency          TYPE acdoca-rhcur,  "AR Invoice-Local Currency
+         aramountincompanycodecurrency  TYPE acdoca-hsl,    "AR Invoice-Loc. Curr. Amount
+         arclearingccode                TYPE acdoca-rbukrs, "AR Invoice- Clearing Company Code
+         arclearingaccountingdocument   TYPE acdoca-augbl,  "AR Invoice - Clearing Document
+         arclearingdocfiscalyear        TYPE acdoca-auggj,  "AR Invoice - Clearing Year
+         arclearingdate                 TYPE acdoca-augdt,  "AR Invoice - Clearing Date
+         ardocumentitemtext             TYPE acdoca-sgtxt,  "AR Invoice-Text
+         ebscompanycode                 TYPE acdoca-rbukrs, "AR Company Code
+         ebsaccountingdocument          TYPE acdoca-belnr,  "EBS-DocumentNo
+         ebsfiscalyear                  TYPE acdoca-gjahr,  "EBS-Year
+         ebsaccountingdocumenttype      TYPE acdoca-blart,  "EBS -Doc. Type
+         ebstransactioncurrency         TYPE acdoca-rwcur,  "EBS-Transaction Crcy
+         ebsamountintransactioncurrency TYPE acdoca-wsl,    "EBS-Trans. Curr. Amount
+         ebscompanycodecurrency         TYPE acdoca-rhcur,  "EBS-Local Currency
+         ebsamountincompanycodecurrency TYPE acdoca-hsl,    "EBS-Loc. Curr. Amount
+         ebspostingdate                 TYPE acdoca-budat,  "EBS-Posting Date
+         ebsdebitcreditcode             TYPE acdoca-drcrk,  "EBS-Debit/Credit
+         ebsglaccount                   TYPE acdoca-racct,  "EBS-Subbank GL in AR CC
+         ebsoffsettingaccount           TYPE acdoca-gkont,  "EBS-Main bank GL in AR CC
+         ebsassignmentreference         TYPE acdoca-zuonr,  "EBS-Assignment
+         ebsdocumentitemtext            TYPE acdoca-sgtxt,  "EBS -Text
+         comments                       TYPE char60,       "Matching Results
+         cleardoc                       TYPE char200,       "Posting Message
+         action                         TYPE flag,          "Matched Item = X to be Cleared
+         cell_style                     TYPE lvc_t_styl,
+         cell_color                     TYPE lvc_t_scol,
+       END OF ty_output,
+       tt_output TYPE STANDARD TABLE OF ty_output WITH DEFAULT KEY.
+
+TYPES: BEGIN OF ty_key,
+         companycode                TYPE bukrs,
+         accountingdocument         TYPE belnr_d,
+         fiscalyear                 TYPE gjahr,
+         accountingdocumentlineitem TYPE buzei,
+       END OF ty_key.
+
+TYPES: tt_rng_bukrs TYPE RANGE OF bukrs,
+       ty_rng_bukrs TYPE LINE OF tt_rng_bukrs.
+
+
+TYPES: tt_excel_table TYPE TABLE OF string.
+
+DATA: lv_bukrs TYPE bukrs,
+      lv_belnr TYPE belnr_d,
+      lv_lifnr TYPE lifnr,
+      lv_kunnr TYPE kunnr,
+      lv_budat TYPE budat,
+      lv_blart TYPE blart,
+      lv_hkont TYPE hkont,
+      lv_horz  TYPE i,
+      lv_path  TYPE string,
+      lv_email TYPE ad_smtpadr.
+
+DATA: g_variant TYPE disvariant.
+
+DATA: gt_paydata TYPE tt_paydata,
+      gt_apdata  TYPE tt_apdata,
+      gt_ardata  TYPE tt_ardata,
+      gt_ebsdata TYPE tt_ebsdata,
+      gt_output  TYPE tt_output.
+
+DATA: gt_rng_arccpob TYPE tt_rng_bukrs,
+      gt_rng_apccpob TYPE tt_rng_bukrs,
+      gt_rng_blart TYPE RANGE OF blart.
+
+DATA: BEGIN OF ls_comment,
+        text1 TYPE char60 VALUE 'Clearing document can be posted',
+        text2 TYPE char60 VALUE 'EBS found, AR invoice Unreconciled',
+        text3 TYPE char60 VALUE 'No EBS found, AR invoice Reconciled',
+        text4 TYPE char60 VALUE 'Payment Differences in AP / AR Invoices',
+        text5 TYPE char60 VALUE 'No EBS found, AR invoice Unreconciled',
+        text6 TYPE char60 VALUE 'Payment Differences in EBS / AP and AR Invoices Matched',
+        text7 TYPE char60 VALUE 'Multiple EBS found, AR invoice Reconciled',
+        text8 TYPE char60 VALUE 'Multiple EBS found, AR invoice Unreconciled',
+      END OF ls_comment.
+
+DATA: gv_ok_code        TYPE sy-ucomm,
+      gv_container      TYPE scrfname VALUE 'CUST_CONT',
+      go_grid           TYPE REF TO cl_gui_alv_grid,
+      go_cust_container TYPE REF TO cl_gui_custom_container,
+      gs_layout         TYPE lvc_s_layo,
+      gs_variant        TYPE disvariant.
+
+
+CONSTANTS: lc_0l  TYPE fins_ledger VALUE '0L',
+           lc_k   TYPE koart VALUE 'K',
+           lc_d   TYPE koart VALUE 'D',
+           lc_s   TYPE koart VALUE 'S',
+           lc_kz  TYPE blart VALUE 'KZ',
+           lc_dz  TYPE blart VALUE 'DZ',
+           lc_zp  TYPE blart VALUE 'ZP',
+           lc_zv  TYPE blart VALUE 'ZV',
+           lc_z1  TYPE blart VALUE 'Z1',
+           lc_h   TYPE shkzg VALUE 'H',
+           lc_x   TYPE char1 VALUE 'X',
+           lc_z9  TYPE char2 VALUE 'Z9',
+           lc_z9s TYPE char3 VALUE 'Z9*',
+           lc_ory TYPE char3 VALUE 'ORY'.
+
+CONSTANTS: gc_key_pob     TYPE zcheckkey VALUE 'ZFI_ICCASH_POB',
+           gc_apinv_blart TYPE rvari_vnam VALUE 'ZFI_ICCASH_APINV_BLART',
+           gc_filename    TYPE char100 VALUE 'IC_Non_Netting_Cash_Application_Results.xls'.

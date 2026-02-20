@@ -1,0 +1,3363 @@
+*-----------------------------------------------------------------------
+*
+* Program Name             : ZFI_IC_CASH_APP
+* Creation Date(MM/DD/YYYY): 01/12/2026
+* Author's Name (& User id): Fayez Kazi (KAZIF)
+* Program Title            : Non-Netting IC Customer Cash Application
+* Technical Specification  : SPEC-63052
+*-----------------------------------------------------------------------
+* Description:
+*-----------------------------------------------------------------------
+* Program for Non-netting IC cash application to identify the relevant
+* AR invoice and identify the bank payment item and then auto clear them.
+*-----------------------------------------------------------------------
+* Change Log
+*-----------------------------------------------------------------------
+*&---------------------------------------------------------------------*
+*& Include          ZFI_IC_CASH_APP_CLASS
+*&---------------------------------------------------------------------*
+
+CLASS lcl_handler DEFINITION.
+  PUBLIC SECTION.
+    METHODS:
+      set_default_values,
+      selection_screen_output,
+      value_help_variant,
+      value_help_blart,
+      f4_save_path_pc,
+      f4_save_path_app,
+      check_lifnr,
+      check_kunnr,
+      check_blart.
+
+    METHODS:
+      get_data,
+      get_payment_data,
+      get_ap_data,
+      get_partial_paid_apinv IMPORTING VALUE(it_paydata) TYPE tt_paydata
+                             CHANGING  VALUE(ct_apdata)  TYPE tt_apdata,
+      get_ar_data,
+      get_ebs_data.
+
+    METHODS: find_matching_ebs IMPORTING VALUE(iv_chk_offset) TYPE flag
+                                         VALUE(iv_chk_paydoc) TYPE flag
+                                         VALUE(iv_chk_invref) TYPE flag
+                                         VALUE(is_paydata)    TYPE ty_paydata
+                               EXPORTING VALUE(et_output_ebs) TYPE tt_output
+                               CHANGING  VALUE(ct_ebsdata)    TYPE tt_ebsdata.
+
+    METHODS: convert_amount IMPORTING VALUE(iv_amt)  TYPE acdoca-wsl
+                                      VALUE(iv_fcur) TYPE acdoca-rwcur
+                                      VALUE(iv_lcur) TYPE acdoca-rwcur
+                            RETURNING VALUE(rv_amt)  TYPE acdoca-wsl.
+
+    METHODS:
+      output_result,
+      populate_final_data,
+      consolidate_output,
+      display_output,
+      display_output_list,
+      prepare_alv_grid,
+      user_command_9001,
+      build_fcat IMPORTING VALUE(it_output) TYPE tt_output
+                           VALUE(iv_act)    TYPE char10
+                 RETURNING VALUE(rt_fcat)   TYPE lvc_t_fcat.
+
+    METHODS:
+      send_email,
+      create_excel_attachment CHANGING VALUE(ct_binary_content) TYPE solix_tab
+                                       VALUE(cv_size)           TYPE so_obj_len.
+
+    METHODS:
+      pc_file_download,
+      prepare_excel_table IMPORTING VALUE(it_output)      TYPE tt_output
+                          EXPORTING VALUE(et_excel_table) TYPE tt_excel_table,
+      appl_file_download.
+
+    METHODS: post_document CHANGING VALUE(ct_output) TYPE tt_output.
+
+ENDCLASS.
+
+CLASS lcl_event_handler DEFINITION.
+  PUBLIC SECTION.
+    METHODS:
+
+      handle_data_changed
+        FOR EVENT data_changed OF cl_gui_alv_grid
+        IMPORTING er_data_changed,
+
+*--   Adding Custom Toolbar buttons
+      m_handle_toolbar
+        FOR EVENT toolbar OF cl_gui_alv_grid
+        IMPORTING e_object e_interactive,
+
+*--   User command on Custom Toolbar buttons
+      m_handle_user_command
+        FOR EVENT after_user_command OF cl_gui_alv_grid
+        IMPORTING e_ucomm.
+
+    METHODS:
+      post_document IMPORTING VALUE(et_output) TYPE tt_output.
+
+
+ENDCLASS.                    "ty_event_handler DEFINITION
+
+CLASS lcl_event_handler IMPLEMENTATION.
+*&---------------------------------------------------------------------*
+*&      METHOD M_HANDLE_TOOLBAR
+*&---------------------------------------------------------------------*
+* ALV Event Handler Method.
+* Add 'Post Clearing' Button to the ALV Toolbar
+*----------------------------------------------------------------------*
+*-- Adding Custom Toolbar buttons
+  METHOD m_handle_toolbar.
+    DATA :
+      ls_toolbar TYPE stb_button.
+
+    IF cb_mode = abap_false.
+      CLEAR ls_toolbar.
+      ls_toolbar-butn_type = 3.
+      APPEND ls_toolbar TO e_object->mt_toolbar.
+
+      CLEAR ls_toolbar.
+      ls_toolbar-butn_type = 0.
+      ls_toolbar-function = 'POSTCLR'.
+      ls_toolbar-icon = icon_positive ."icon_generate.
+      ls_toolbar-quickinfo = 'Post the Clearing Document'(t05).
+      APPEND ls_toolbar TO e_object->mt_toolbar.
+    ENDIF.
+  ENDMETHOD.                    "m_handle_toolbar
+*&---------------------------------------------------------------------*
+*&      METHOD M_HANDLE_USER_COMMAND
+*&---------------------------------------------------------------------*
+* ALV Event Handler Method
+* When user Click on Post Clearing Document in Online Mode. It create
+* the Clearing Document and refresh the output to display the Post Messages.
+*----------------------------------------------------------------------*
+*-- User command on Custom Toolbar buttons
+  METHOD m_handle_user_command.
+    CASE e_ucomm.
+      WHEN 'POSTCLR'.
+        me->post_document( EXPORTING et_output = gt_output ).
+
+*-- Refresh Layout
+        go_grid->refresh_table_display(
+          EXPORTING
+          is_stable      = VALUE lvc_s_stbl( row = abap_true col = abap_true )
+          i_soft_refresh = abap_true
+        ).
+      WHEN OTHERS.
+    ENDCASE.
+  ENDMETHOD.                    "m_handle_USER_COMMAND
+*&---------------------------------------------------------------------*
+*&      METHOD HANDLE_DATA_CHANGED
+*&---------------------------------------------------------------------*
+* ALV Event Handler Method
+* When user Click on CheckBox on the ALV Output in Online Mode, this
+* Checks if the line is selectable or not.
+*----------------------------------------------------------------------*
+  METHOD handle_data_changed.
+
+    DATA: ls_mod_cell TYPE lvc_s_modi,
+          ls_output   TYPE ty_output.
+
+    " Loop through modified cells
+    LOOP AT er_data_changed->mt_mod_cells INTO ls_mod_cell.
+      " Check if SEL field was modified
+      IF ls_mod_cell-fieldname = 'SEL' AND ls_mod_cell-value = abap_true.
+        " Read the corresponding row
+        READ TABLE gt_output ASSIGNING FIELD-SYMBOL(<lfs_output>) INDEX ls_mod_cell-row_id.
+        IF sy-subrc = 0.
+          " Check if ACTION is not 'X'
+          IF <lfs_output>-action = abap_false.
+            CALL METHOD er_data_changed->add_protocol_entry
+              EXPORTING
+                i_msgid     = '00'
+                i_msgty     = 'E'
+                i_msgno     = '398'
+                i_msgv1     = 'Selection only allowed'(t06)
+                i_msgv2     = 'for record ready to Clear'(t07)
+                i_fieldname = 'SEL'
+                i_row_id    = ls_mod_cell-row_id.
+          ENDIF.
+        ENDIF.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD POST_DOCUMENT
+*&---------------------------------------------------------------------*
+* When user Click on Post Clearing Document in Online Mode. It behaves
+* like a wrapper to the POST_DOCUMENT method
+*----------------------------------------------------------------------*
+  METHOD post_document.
+
+*    DATA: lt_output TYPE tt_output.
+
+    DATA(lo_ucom_handler) = NEW lcl_handler( ).
+    "lt_output = VALUE #( FOR ls IN gt_output WHERE ( sel = abap_true ) ( ls ) ).
+
+    lo_ucom_handler->post_document( CHANGING ct_output = gt_output ).
+    FREE lo_ucom_handler.
+
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_handler IMPLEMENTATION.
+*&---------------------------------------------------------------------*
+*&      METHOD SET_DEFALUT_VALUES
+*&---------------------------------------------------------------------*
+* Set Default values on Loading
+*----------------------------------------------------------------------*
+  METHOD set_default_values.
+    IF s_lifnr[] IS INITIAL.
+      s_lifnr[] = VALUE #( ( sign = 'I' option = 'CP' low = lc_z9s ) ).
+    ENDIF.
+    IF s_kunnr[] IS INITIAL.
+      s_kunnr[] = VALUE #( ( sign = 'I' option = 'CP' low = lc_z9s ) ).
+    ENDIF.
+
+    IF s_blart[] IS INITIAL.
+      s_blart[] = VALUE #( ( sign = 'I' option = 'EQ' low = lc_zp )
+                           ( sign = 'I' option = 'EQ' low = lc_kz )
+                           ( sign = 'I' option = 'EQ' low = lc_zv ) ).
+    ENDIF.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD SELECTION_SCREEN_OUTPUT
+*&---------------------------------------------------------------------*
+* Initialize and Display characteristic of the Selection Screen
+*----------------------------------------------------------------------*
+  METHOD selection_screen_output.
+    LOOP AT SCREEN.
+
+      IF cb_mode = abap_true.
+        IF screen-group1 = 'FLD' OR screen-group1 = 'CBE'.
+          screen-invisible = 1.
+          screen-active = 0.
+          MODIFY SCREEN.
+          cb_file = abap_false.
+          cb_of = abap_false.
+        ENDIF.
+      ENDIF.
+
+      IF cb_file = abap_false.
+        IF screen-group1 = 'RAF' OR screen-group1 = 'AF' OR
+           screen-group1 = 'RPC' OR screen-group1 = 'PC'.
+          screen-invisible = 1.
+          screen-active = 0.
+          MODIFY SCREEN.
+        ENDIF.
+      ELSE.
+        IF rb_pc = abap_true.
+          IF screen-group1 = 'AF'.
+            screen-invisible = 1.
+            screen-active = 0.
+            MODIFY SCREEN.
+          ENDIF.
+        ELSEIF rb_af = abap_true.
+          IF screen-group1 = 'PC'.
+            screen-invisible = 1.
+            screen-active = 0.
+            MODIFY SCREEN.
+          ENDIF.
+        ENDIF.
+      ENDIF.
+      IF cb_of = abap_false.
+        IF screen-group1 = 'EML'.
+          screen-invisible = 1.
+          screen-active = 0.
+          MODIFY SCREEN.
+        ENDIF.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD VALUE_HELP_VARIANT
+*&---------------------------------------------------------------------*
+* Value Help for User to choose saved Layout of the Output
+*----------------------------------------------------------------------*
+  METHOD value_help_variant.
+
+    DATA: ls_variant TYPE disvariant.
+
+    ls_variant-report = sy-repid.  "Bind variants to this report
+    ls_variant-username = sy-uname. "Optional: restrict to user variants
+
+    CALL FUNCTION 'REUSE_ALV_VARIANT_F4'
+      EXPORTING
+        is_variant    = ls_variant
+        i_save        = 'A'          "A=All (User+Global), 'X'=User only, ' ' = none
+      IMPORTING
+        es_variant    = ls_variant
+      EXCEPTIONS
+        not_found     = 1
+        program_error = 2
+        OTHERS        = 3.
+
+    IF sy-subrc = 0.
+      p_var = ls_variant-variant.
+    ENDIF.
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD VALUE_HELP_BLART
+*&---------------------------------------------------------------------*
+* Value Help for AP Payment Document Type (ZP - auto/KZ - Manual)
+*----------------------------------------------------------------------*
+  METHOD value_help_blart.
+
+    " Value help table: VALUE + optional TEXT (DDTEXT)
+    DATA: lt_values TYPE TABLE OF dd07v,
+          ls_values TYPE dd07v,
+          lt_return TYPE TABLE OF ddshretval.
+
+    " Clear and fill the 2 allowed values
+    CLEAR ls_values.
+    ls_values-domvalue_l = lc_zp. "'ZP'.
+    ls_values-ddtext     = 'ZP – Automatic Payment'(v01).
+    APPEND ls_values TO lt_values.
+
+    ls_values-domvalue_l = lc_kz. "'KZ'.
+    ls_values-ddtext     = 'KZ – Manual Payment'(v02).
+    APPEND ls_values TO lt_values.
+
+    ls_values-domvalue_l = lc_zv. "'ZV'.
+    ls_values-ddtext     = 'ZV – Payment Clearing'(v03).
+    APPEND ls_values TO lt_values.
+
+    " Call generic F4 with internal table
+    CALL FUNCTION 'F4IF_INT_TABLE_VALUE_REQUEST'
+      EXPORTING
+        retfield         = 'DOMVALUE_L'       "field returned from value_tab
+        dynpprog         = sy-repid
+        dynpnr           = sy-dynnr
+        dynprofield      = 'S_BLART-LOW'      "field to populate (caller may be LOW/HIGH)
+        value_org        = 'S'                "structured (VALUE/TEXT)
+        callback_program = sy-repid
+        display          = 'F'                "popup with search help-style list
+      TABLES
+        value_tab        = lt_values          "the list of allowed values
+        return_tab       = lt_return
+      EXCEPTIONS
+        parameter_error  = 1
+        no_values_found  = 2
+        OTHERS           = 3.
+
+    IF sy-subrc = 0 AND lt_return IS NOT INITIAL.
+      " Take the first chosen value
+      READ TABLE lt_return INDEX 1 INTO DATA(ls_ret).
+      IF sy-subrc = 0.
+        s_blart-low = ls_ret-fieldval.
+      ENDIF.
+    ENDIF.
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD F4_SAVE_PATH_PC
+*&---------------------------------------------------------------------*
+* User Select the Download Folder on the PC
+*----------------------------------------------------------------------*
+  METHOD f4_save_path_pc.
+
+    DATA: lv_fullpath TYPE string,
+          lv_filename TYPE string,
+          lv_path     TYPE string,
+          lv_save     TYPE abap_bool,
+          lt_filetab  TYPE filetable,
+          lv_rc       TYPE i.
+
+    " Provide default file name and filters (adjust as needed)
+    lv_filename = 'IC_Cash_App_Results.xls'.
+
+    " NOTE: This dialog requires SAP GUI for Windows (frontend).
+    CALL METHOD cl_gui_frontend_services=>file_save_dialog
+      EXPORTING
+        default_extension    = 'xls'                      " default extension
+        default_file_name    = lv_filename
+        file_filter          = 'Excel (*.xls)|*.xls|All files (*.*)|*.*'
+        prompt_on_overwrite  = abap_true
+      CHANGING
+        filename             = lv_filename
+        path                 = lv_path
+        fullpath             = lv_fullpath
+        user_action          = lv_rc
+      EXCEPTIONS
+        cntl_error           = 1
+        error_no_gui         = 2
+        not_supported_by_gui = 3
+        OTHERS               = 4.
+
+    IF sy-subrc <> 0.
+      MESSAGE e398(00) WITH 'Frontend dialog error: cannot open Save As'(m08).
+    ENDIF.
+
+    " user_action: 0 = OK, 1 = Cancel
+    IF lv_rc = 0 AND lv_fullpath IS NOT INITIAL.
+      p_path1 = lv_fullpath.
+    ENDIF.
+
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD F4_SAVE_PATH_APP
+*&---------------------------------------------------------------------*
+* User Select the AL11 File Path Location
+*----------------------------------------------------------------------*
+  METHOD f4_save_path_app.
+
+    DATA: lv_dir   TYPE char1,
+          lv_fmask TYPE char1.
+
+    CALL FUNCTION '/SAPDMC/LSM_F4_SERVER_FILE'
+      EXPORTING
+        directory        = lv_dir
+        filemask         = lv_fmask
+      IMPORTING
+        serverfile       = p_path2
+      EXCEPTIONS
+        canceled_by_user = 1
+        OTHERS           = 2.
+    IF sy-subrc <> 0.
+      MESSAGE ID sy-msgid TYPE sy-msgty NUMBER sy-msgno
+              WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4.
+    ENDIF.
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD CHECK_LIFNR
+*&---------------------------------------------------------------------*
+* Check if User enters the Valid Supplier (Starts with Z9 for IC)
+*----------------------------------------------------------------------*
+  METHOD check_lifnr.
+    "Check if Supplier is Initial, then Populate value 'Z9*'.
+    IF s_lifnr[] IS INITIAL.
+      s_lifnr[] = VALUE #( ( sign = 'I' option = 'CP' low = lc_z9s ) ).
+    ELSE.
+      "Check if Supplier value is different than starting with Z9.
+      LOOP AT s_lifnr INTO DATA(ls).
+        IF ls-low NS lc_z9. "'Z9'.
+          MESSAGE e048(zfi) WITH 'Please enter valid Supplier'(m09).
+        ENDIF.
+        IF ls-high IS NOT INITIAL AND ls-high NS lc_z9. "'Z9'.
+          MESSAGE e048(zfi) WITH 'Please enter valid Supplier'(m09).
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD CHECK_KUNNR
+*&---------------------------------------------------------------------*
+* Check if User enters the Valid Customer (Starts with Z9 for IC)
+*----------------------------------------------------------------------*
+  METHOD check_kunnr.
+    "Check if Customer is Initial, then Populate value 'Z9*'.
+    IF s_kunnr[] IS INITIAL.
+      s_kunnr[] = VALUE #( ( sign = 'I' option = 'CP' low = lc_z9s ) ).
+    ELSE.
+      "Check if Customer value is different than starting with Z9.
+      LOOP AT s_kunnr INTO DATA(ls).
+        IF ls-low NS lc_z9. "'Z9'.
+          MESSAGE e048(zfi) WITH 'Please enter valid Customer'(m11).
+        ENDIF.
+        IF ls-high IS NOT INITIAL AND ls-high NS lc_z9. "'Z9'.
+          MESSAGE e048(zfi) WITH 'Please enter valid Customer'(m11).
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD CHECK_BLART
+*&---------------------------------------------------------------------*
+* Check if User enters the Valid AP Payment Document Type
+*----------------------------------------------------------------------*
+  METHOD check_blart.
+
+    LOOP AT s_blart INTO DATA(ls_blart).
+      IF ls_blart-low = lc_zp OR ls_blart-low = lc_kz OR ls_blart-low = lc_zv.
+      ELSE.
+        MESSAGE e048(zfi) WITH 'Please enter valid Payment Doc. Type'(m10).
+      ENDIF.
+      IF ls_blart-high IS INITIAL OR ( ls_blart-high = lc_zp OR ls_blart-high = lc_kz OR ls_blart-high = lc_zv ).
+      ELSE.
+        MESSAGE e048(zfi) WITH 'Please enter valid Payment Doc. Type'(m10).
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD GET_DATA
+*&---------------------------------------------------------------------*
+* 1. Get AP Payment and AP Invoice Data
+* 2. Get AR Invoice Data
+* 3. Get EBS Document Data
+*----------------------------------------------------------------------*
+  METHOD get_data.
+
+    "Step 1 : Get AP Payment Data
+    get_payment_data( ).
+
+    "Step 2: Get AP Invoice Data
+    get_ap_data( ).
+
+    "Step 3: Get AR Invoice Data
+    get_ar_data( ).
+
+    "Step 4: Get EBS Data
+    get_ebs_data( ).
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD GET_PAYMENT_DATA
+*&---------------------------------------------------------------------*
+* 1. Find the AP Payment Posted against the Selection Screen.
+* 2. For the Split Documents do the Summerization
+* 3. Find the Bank and GL Account against the Payment Documents
+* 4. Fill All the Payment Data into GT_PAYDATA
+*----------------------------------------------------------------------*
+  METHOD get_payment_data.
+
+    DATA: lv_amounttc TYPE acdoca-wsl,
+          lv_amountcc TYPE acdoca-hsl.
+
+    "Case 1 : Get the Payment Data
+    SELECT DISTINCT
+           a~rldnr,
+           a~rbukrs,
+           a~belnr,
+           a~gjahr,
+           a~docln,
+           a~blart,
+           a~budat,
+           a~rwcur,   "Trans. Currency from Bank Line
+           a~wsl,     "Trans. Amount from Bank Line
+           a~rhcur,   "Local Currency from Bank Line
+           a~hsl,     "Local Amount from Bank Line
+           a~buzei,
+           hdr~xblnr,
+           hdr~bktxt,
+           hdr~xref1_hd,
+           hdr~bvorg,
+           cc~bukrs AS arcc,
+           cc~bukrs AS arccpob,
+           a~rbukrs AS apccpob
+           FROM acdoca AS a
+           INNER JOIN acdoca AS b
+           ON a~rbukrs = b~rbukrs AND a~belnr = b~belnr AND a~gjahr = b~gjahr AND
+              b~rldnr = @lc_0l AND b~koart = @lc_k
+           INNER JOIN bkpf AS hdr
+           ON a~rbukrs = hdr~bukrs AND a~belnr = hdr~belnr AND a~gjahr = hdr~gjahr
+           INNER JOIN t001 AS cc
+           ON b~rassc = cc~rcomp
+      WHERE   a~rldnr = @lc_0l         AND
+              a~rbukrs   IN @s_apcc    AND
+              a~belnr    IN @s_belnr   AND
+              a~blart    IN @s_blart   AND
+              a~xtruerev NE @lc_x      AND
+              a~koart = @lc_s          AND
+              a~glaccount_type = @lc_x AND
+              b~lifnr    IN @s_lifnr   AND
+              b~rassc IS NOT INITIAL   AND
+              a~budat IN @s_budat
+      ORDER BY a~rbukrs,a~belnr,a~gjahr
+      INTO TABLE @DATA(lt_paydata_temp).
+    IF sy-subrc = 0.
+    ENDIF.
+
+    IF lt_paydata_temp[] IS NOT INITIAL.
+      DATA: lt_paydata  LIKE lt_paydata_temp,
+            ls_paydata1 LIKE LINE OF lt_paydata.
+      "In case of Split Document, do the summerization
+      LOOP AT lt_paydata_temp INTO DATA(ls_pytmp) GROUP BY (
+        rbukrs = ls_pytmp-rbukrs belnr = ls_pytmp-belnr gjahr = ls_pytmp-gjahr
+        ) ASCENDING ASSIGNING FIELD-SYMBOL(<pygrp>).
+        CLEAR: lv_amounttc, lv_amountcc.
+        LOOP AT GROUP <pygrp> INTO DATA(pyrow).
+          ls_paydata1 = CORRESPONDING #( pyrow ).
+          lv_amounttc = pyrow-wsl + lv_amounttc.
+          lv_amountcc = pyrow-hsl + lv_amountcc.
+        ENDLOOP.
+        ls_paydata1-wsl = lv_amounttc.
+        ls_paydata1-hsl = lv_amountcc.
+        APPEND ls_paydata1 TO lt_paydata.
+        CLEAR: ls_paydata1.
+      ENDLOOP.
+
+      "First Build the AR CC and AR CC - POB Range
+      SELECT zkey1 AS key, zkey2 AS companycode, zkey3 AS pobcc FROM zdefaultvalues WHERE zkey1 = @gc_key_pob
+          ORDER BY PRIMARY KEY
+          INTO TABLE @DATA(lt_pob_cc).
+      IF sy-subrc = 0.
+      ENDIF.
+
+      "Build the AP CC POB Range Table
+      "In Case of AP Payment on Behalf case, find the Paying CC
+      DATA(lt_rng_apccpob) = VALUE tt_rng_bukrs( FOR ls_pycc IN lt_paydata
+                                               ( sign = 'I' option = 'EQ' low = ls_pycc-rbukrs ) ).
+      IF lt_rng_apccpob[] IS NOT INITIAL.
+        SORT lt_rng_apccpob BY low.
+        DELETE ADJACENT DUPLICATES FROM lt_rng_apccpob COMPARING low.
+        SELECT bukrs, zbukr FROM t042 WHERE bukrs IN @lt_rng_apccpob ORDER BY bukrs INTO TABLE @DATA(lt_apccpob).
+      ENDIF.
+
+      "Now Populate AR CC POB and AP CC POB into LT_PAYDATA
+      LOOP AT lt_paydata ASSIGNING FIELD-SYMBOL(<lfs_py>).
+        DATA(lv_arccpob) = VALUE #( lt_pob_cc[ companycode = <lfs_py>-arcc ]-pobcc OPTIONAL ).
+        IF lv_arccpob IS NOT INITIAL.
+          <lfs_py>-arccpob = lv_arccpob.
+        ENDIF.
+        "Also populate the Range Tables of ARCCPOB
+        APPEND VALUE ty_rng_bukrs( sign = 'I' option = 'EQ' low = <lfs_py>-arccpob ) TO gt_rng_arccpob.
+
+        DATA(lv_apccpob) = VALUE #( lt_apccpob[ bukrs = <lfs_py>-rbukrs ]-zbukr OPTIONAL ).
+        IF lv_apccpob IS NOT INITIAL.
+          <lfs_py>-apccpob = lv_apccpob.
+          "Also populate the Range Tables of APCCPOB
+          APPEND VALUE ty_rng_bukrs( sign = 'I' option = 'EQ' low = lv_apccpob ) TO gt_rng_apccpob.
+        ENDIF.
+      ENDLOOP.
+
+      SORT: gt_rng_apccpob BY low,
+            gt_rng_arccpob BY low.
+      DELETE ADJACENT DUPLICATES FROM: gt_rng_apccpob COMPARING low,
+                                       gt_rng_arccpob COMPARING low.
+
+      "For Auto-Posting Documents find the Bank and GL Account
+      DATA(lt_zp_paydata) = VALUE tt_paydata( FOR ls_paydata IN lt_paydata WHERE ( blart = lc_zp ) ( CORRESPONDING #( ls_paydata ) ) ).
+      IF lt_zp_paydata IS NOT INITIAL.
+        SELECT a~laufd, a~laufi, a~zbukr AS bukrs, a~vblnr AS belnr, a~zaldt AS budat, a~zbnkn_long AS bankn
+          FROM reguh AS a
+          FOR ALL ENTRIES IN @lt_zp_paydata
+          WHERE a~zbukr = @lt_zp_paydata-rbukrs AND
+                a~vblnr = @lt_zp_paydata-belnr AND
+                a~zaldt = @lt_zp_paydata-budat
+          INTO TABLE @DATA(lt_zp_reguh_temp).
+        IF sy-subrc = 0.
+          DATA(lt_zp_reguh) = VALUE tt_reguh( FOR ls_reguh IN lt_zp_reguh_temp (
+                                       laufd = ls_reguh-laufd
+                                       laufi = ls_reguh-laufi
+                                       bukrs = ls_reguh-bukrs
+                                       belnr = ls_reguh-belnr
+                                       budat = ls_reguh-budat
+                                       bankn = CONV t012k-hkont( ls_reguh-bankn ) ) ).
+          SELECT bukrs, bankn, hkont FROM t012k
+            FOR ALL ENTRIES IN @lt_zp_reguh
+            WHERE bukrs IN @gt_rng_arccpob AND "gt_rng_pobcc AND
+                  bankn = @lt_zp_reguh-bankn
+            INTO TABLE @DATA(lt_zp_t012k).
+          IF sy-subrc = 0.
+            SORT lt_zp_t012k BY bukrs bankn.
+          ENDIF.
+        ENDIF.
+        CLEAR: lt_zp_paydata.
+      ENDIF.
+
+      "For Manual Payment find the Bank and Corresponding GL Account for CBP
+      DATA(lt_kz_paydata) = VALUE tt_kz_paydata( FOR ls_kz IN lt_paydata WHERE ( blart = lc_kz ) (
+                                     reqno = COND #( WHEN ls_kz-xblnr IS NOT INITIAL
+                                                     THEN CONV zfi_reqno( ls_kz-xblnr )
+                                                     ELSE CONV zfi_reqno( ls_kz-xref1_hd ) )
+                                     bukrs = ls_kz-rbukrs
+                                     belnr = ls_kz-belnr
+                                     gjahr = ls_kz-gjahr
+                                     budat = ls_kz-budat
+                                     bktxt = ls_kz-bktxt ) ).
+      IF lt_kz_paydata[] IS NOT INITIAL.
+        "Find the Header Text and Corresponding Bank and GL from BKPF, ZFI_CBP_HEADER
+        DELETE lt_kz_paydata WHERE NOT ( bktxt CP '*CBP*' OR
+                                         bktxt CP '*cbp*' OR
+                                         bktxt CP '*Cbp*' OR
+                                         bktxt CP '*cBp*' OR
+                                         bktxt CP '*CBp*' OR
+                                         bktxt CP '*cBP*' OR
+                                         bktxt CP '*CbP*' OR
+                                         bktxt CP '*cbP*' ).
+        DELETE lt_kz_paydata WHERE reqno IS INITIAL.
+        IF lt_kz_paydata[] IS NOT INITIAL.
+          "Now find the Bank and GL
+          SELECT a~reqno, a~bukrs, a~belnr, a~budat, a~bankn
+            FROM zfi_cbp_header AS a
+            FOR ALL ENTRIES IN @lt_kz_paydata
+            WHERE a~reqno = @lt_kz_paydata-reqno AND
+                  a~bukrs = @lt_kz_paydata-bukrs AND
+                  a~budat = @lt_kz_paydata-budat
+            ORDER BY PRIMARY KEY
+            INTO TABLE @DATA(lt_cbp_header_temp).
+          IF sy-subrc = 0.
+            DATA(lt_cbp_header) = VALUE tt_cbp_header( FOR ls_tmp IN lt_cbp_header_temp (
+                                  VALUE #( BASE CORRESPONDING #( ls_tmp ) bankn = CONV bankn( ls_tmp-bankn ) ) ) ).
+            SELECT bukrs, bankn, hkont FROM t012k
+              FOR ALL ENTRIES IN @lt_cbp_header
+              WHERE bukrs IN @gt_rng_arccpob AND
+                    bankn = @lt_cbp_header-bankn
+              INTO TABLE @DATA(lt_kz_t012k).
+            IF sy-subrc = 0.
+            ENDIF.
+          ENDIF.
+        ENDIF.
+        CLEAR: lt_kz_paydata.
+      ENDIF.
+
+      "For ZV Documents find the Bank Account and GL Account
+      DATA(lt_zv_paydata) = VALUE tt_paydata( FOR ls_zv_paydata IN lt_paydata WHERE ( blart = lc_zv ) ( CORRESPONDING #( ls_zv_paydata ) ) ).
+      IF lt_zv_paydata[] IS NOT INITIAL.
+        "Find the Bank Account and Run ID and Identification
+        SELECT r~laufd, r~laufi, zp~bukrs AS bukrs, zp~belnr, zv~bukrs AS zvbukrs,
+               zv~belnr AS zvbelnr, zv~budat AS budat, r~zbnkn_long AS bankn
+          FROM bkpf AS zp
+          INNER JOIN bkpf AS zv
+          ON zp~bvorg = zv~bvorg AND zp~blart = @lc_zp AND zv~blart = @lc_zv
+          INNER JOIN reguh AS r
+          ON zp~bukrs = r~zbukr AND zp~belnr = r~vblnr AND zp~budat = r~zaldt
+          FOR ALL ENTRIES IN @lt_zv_paydata
+          WHERE zp~bukrs IN @gt_rng_apccpob AND
+                zp~budat = @lt_zv_paydata-budat AND
+                zv~bukrs = @lt_zv_paydata-rbukrs AND
+                zv~bvorg = @lt_zv_paydata-bvorg AND
+                r~zbnkn_long IS NOT INITIAL
+          INTO TABLE @DATA(lt_zv_reguh_temp).
+        IF sy-subrc = 0 AND lt_zv_reguh_temp[] IS NOT INITIAL.
+          DATA(lt_zv_reguh) = VALUE tt_reguh( FOR ls_zv_reguh_temp IN lt_zv_reguh_temp ( CORRESPONDING #( ls_zv_reguh_temp ) ) ).
+          SELECT bukrs, bankn, hkont FROM t012k
+                FOR ALL ENTRIES IN @lt_zv_reguh
+                WHERE bukrs IN @gt_rng_arccpob AND
+                      bankn = @lt_zv_reguh-bankn
+                INTO TABLE @DATA(lt_zv_t012k).
+          IF sy-subrc = 0.
+            SORT lt_zv_t012k BY bukrs bankn.
+          ENDIF.
+        ENDIF.
+      ENDIF.
+
+      "Populate the Payment Data
+      gt_paydata = VALUE #( FOR ls_py IN lt_paydata
+                            LET ls_zp_reguh = VALUE #( lt_zp_reguh[ bukrs = ls_py-rbukrs
+                                                                    belnr = ls_py-belnr
+                                                                    budat = ls_py-budat ] OPTIONAL )
+                                ls_zp_t012k = VALUE #( lt_zp_t012k[ bukrs = ls_py-arccpob "arcc
+                                                                    bankn = ls_zp_reguh-bankn ] OPTIONAL )
+                                ls_kz_cbphdr = VALUE #( lt_cbp_header[ reqno = COND #( WHEN ls_py-xblnr IS NOT INITIAL
+                                                                                       THEN CONV zfi_reqno( ls_py-xblnr )
+                                                                                       ELSE CONV zfi_reqno( ls_py-xref1_hd ) )
+                                                                       bukrs = ls_py-rbukrs
+                                                                       budat = ls_py-budat ] OPTIONAL )
+                                ls_kz_t012k = VALUE #( lt_kz_t012k[ bukrs = ls_py-arccpob "arcc
+                                                                    bankn = ls_kz_cbphdr-bankn ] OPTIONAL )
+                                ls_zv_reguh = VALUE #( lt_zv_reguh[ zvbukrs = ls_py-rbukrs
+                                                                    zvbelnr = ls_py-belnr
+                                                                    budat = ls_py-budat ] OPTIONAL )
+                                ls_zv_t012k = VALUE #( lt_zv_t012k[ bukrs = ls_py-arccpob "arcc
+                                                                    bankn = ls_zv_reguh-bankn ] OPTIONAL )
+                            IN
+                            (
+                            VALUE #( BASE CORRESPONDING #( ls_py )
+                                     laufd = COND #( WHEN ls_py-blart = lc_zp THEN ls_zp_reguh-laufd
+                                                     WHEN ls_py-blart = lc_zv THEN ls_zv_reguh-laufd )
+                                     laufi = COND #( WHEN ls_py-blart = lc_zp THEN ls_zp_reguh-laufi
+                                                     WHEN ls_py-blart = lc_zv THEN ls_zv_reguh-laufi )
+                                     bankn = COND #( WHEN ls_py-blart = lc_zp THEN ls_zp_reguh-bankn
+                                                     WHEN ls_py-blart = lc_kz THEN ls_kz_cbphdr-bankn
+                                                     WHEN ls_py-blart = lc_zv THEN ls_zv_reguh-bankn )
+                                     hkont = COND #( WHEN ls_py-blart = lc_zp THEN ls_zp_t012k-hkont
+                                                     WHEN ls_py-blart = lc_kz THEN ls_kz_t012k-hkont
+                                                     WHEN ls_py-blart = lc_zv THEN ls_zv_t012k-hkont )
+                                     ) ) ).
+    ENDIF.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD GET_AP_DATA
+*&---------------------------------------------------------------------*
+* 1. Fill the List of Relevant AP Invoice Document types
+* 2. Find the AP Invoice Data against the AP Payment Data
+* 3. For the Split Documents do the Summerization
+* 3. Fill all the AP Invoice Data into GT_APDATA
+*----------------------------------------------------------------------*
+  METHOD get_ap_data.
+
+    DATA: ls_apdata TYPE ty_apdata,
+          lt_apdata TYPE tt_apdata.
+
+    DATA: lv_amounttc TYPE acdoca-wsl,
+          lv_amountcc TYPE acdoca-hsl.
+
+
+    IF gt_paydata[] IS INITIAL.
+      RETURN.
+    ENDIF.
+    "Based on the Payment Data, Now pull the AP Invoice Data
+    "1. Find the Respective AP Doc Types
+    SELECT sign, opti, low, high FROM tvarvc
+      WHERE name = @gc_apinv_blart
+      INTO TABLE @DATA(lt_apinv_blart).
+    IF sy-subrc = 0.
+      gt_rng_blart = VALUE #( FOR ls_blart IN lt_apinv_blart (
+                              sign = ls_blart-sign
+                              option = ls_blart-opti
+                              low = ls_blart-low
+                              high = ls_blart-high ) ).
+    ENDIF.
+    "2. Fetch the AP Invoice Details
+    SELECT gl~sourceledger,
+           gl~companycode,
+           gl~fiscalyear,
+           gl~accountingdocument,
+           gl~ledgergllineitem,
+           gl~supplier,
+           gl~glaccount,
+           gl~accountingdocumentitem,
+           gl~partnercompany,
+           gl~clearingaccountingdocument,
+           gl~clearingdocfiscalyear,
+           gl~clearingdate,
+           hdr~xblnr,
+           hdr~bktxt,
+           cc~bukrs AS arcc,
+           gl~transactioncurrency,
+           gl~amountintransactioncurrency,
+           gl~companycodecurrency,
+           gl~amountincompanycodecurrency,
+           gl~postingdate,
+           gl~documentdate,
+           gl~accountingdocumenttype,
+           gl~documentitemtext
+     FROM i_glaccountlineitemrawdata WITH PRIVILEGED ACCESS AS gl
+     INNER JOIN bkpf AS hdr ON gl~companycode = hdr~bukrs AND
+                               gl~accountingdocument = hdr~belnr AND
+                               gl~fiscalyear = hdr~gjahr
+     INNER JOIN t001 AS cc ON gl~partnercompany = cc~rcomp
+     FOR ALL ENTRIES IN @gt_paydata
+     WHERE gl~sourceledger               = @lc_0l AND
+           gl~accountingdocumenttype     IN @gt_rng_blart AND
+           gl~companycode                = @gt_paydata-rbukrs AND
+           gl~clearingdocfiscalyear      = @gt_paydata-gjahr AND
+           gl~clearingaccountingdocument = @gt_paydata-belnr AND
+           gl~financialaccounttype       = @lc_k
+     INTO TABLE @DATA(lt_ap_invdata).
+    IF sy-subrc = 0.
+    ENDIF.
+
+    IF lt_ap_invdata[] IS NOT INITIAL.
+      "Now do the Summerization for Split Invoice
+      LOOP AT lt_ap_invdata INTO DATA(ls_invdata)
+        GROUP BY ( companycode = ls_invdata-companycode
+                   accountingdocument = ls_invdata-accountingdocument
+                   fiscalyear = ls_invdata-fiscalyear
+                   glaccount = ls_invdata-glaccount
+                   accountingdocumentitem = ls_invdata-accountingdocumentitem ) ASCENDING
+        ASSIGNING FIELD-SYMBOL(<group>).
+
+        CLEAR: lv_amounttc, lv_amountcc.
+        LOOP AT GROUP <group> INTO DATA(row).
+          ls_apdata = CORRESPONDING #( row ).
+          lv_amounttc = row-amountintransactioncurrency + lv_amounttc.
+          lv_amountcc = row-amountincompanycodecurrency + lv_amountcc.
+        ENDLOOP.
+
+        ls_apdata-amountintransactioncurrency = lv_amounttc.
+        ls_apdata-amountincompanycodecurrency = lv_amountcc.
+
+        APPEND ls_apdata TO lt_apdata.
+        CLEAR: ls_apdata, lv_amounttc, lv_amountcc.
+      ENDLOOP.
+
+      "Now Calculate the Number of AP Invoices Per Payment Document
+      LOOP AT lt_apdata ASSIGNING FIELD-SYMBOL(<apdata>)
+        GROUP BY ( clearingaccountingdocument = <apdata>-clearingaccountingdocument
+                   clearingdocfiscalyear      = <apdata>-clearingdocfiscalyear
+                   size = GROUP SIZE ) ASCENDING
+        ASSIGNING FIELD-SYMBOL(<numgroup>).
+
+        " Update all records in group with count
+        LOOP AT GROUP <numgroup> ASSIGNING FIELD-SYMBOL(<member>).
+          <member>-numapinv = <numgroup>-size.
+        ENDLOOP.
+      ENDLOOP.
+
+      gt_apdata = VALUE #( FOR ls IN lt_apdata (
+                           VALUE #( BASE CORRESPONDING #( ls )
+                                    reference = ls-xblnr ) ) ).
+    ENDIF.
+
+    "Now Check for the Partial Payment scenario for Manual Payments
+*    get_partial_paid_apinv( EXPORTING it_paydata = gt_paydata CHANGING ct_apdata = gt_apdata ).
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD GET_PARTIAL_PAID_APINV
+*&---------------------------------------------------------------------*
+* 1. Find the Invoice Reference of the KZ Manual Payment
+* 2. Find the AP Invoice Data against the Invoice Ref of the Payment Data
+*----------------------------------------------------------------------*
+  METHOD get_partial_paid_apinv.
+
+    DATA: lt_keys TYPE HASHED TABLE OF ty_key
+      WITH UNIQUE KEY companycode accountingdocument fiscalyear accountingdocumentlineitem.
+
+    DATA: ls_apdata TYPE ty_apdata.
+
+    "Step 1. Check only for Manual Payments
+    DATA(lt_kz_paydata) = VALUE tt_paydata( FOR ls_py IN it_paydata USING KEY by_blart WHERE ( blart = lc_kz ) ( ls_py ) ).
+    IF lt_kz_paydata[] IS NOT INITIAL.
+      "Step 2. Check for Invoice Reference of the Manual Payment
+      SELECT DISTINCT
+             rldnr,
+             rbukrs,
+             belnr,
+             gjahr,
+             budat,
+             rebzg,  "Inv ref Doc
+             rebzj,  "Inv ref Year
+             rebzz   "Inv ref Doc item
+             FROM acdoca
+             FOR ALL ENTRIES IN @lt_kz_paydata
+             WHERE rldnr = @lc_0l AND
+                   rbukrs = @lt_kz_paydata-rbukrs AND
+                   belnr = @lt_kz_paydata-belnr AND
+                   gjahr = @lt_kz_paydata-gjahr AND
+                   koart = @lc_k AND
+                   rebzg IS NOT INITIAL
+             INTO TABLE @DATA(lt_invref_paydata).
+      IF sy-subrc = 0.
+        "If any data found, which has the Invoice Reference, then fetch the data based on the Inv ref.
+        "2. Fetch the AP Invoice Details
+        SELECT gl~sourceledger,
+               gl~companycode,
+               gl~fiscalyear,
+               gl~accountingdocument,
+               gl~ledgergllineitem,
+               gl~supplier,
+               gl~glaccount,
+               gl~accountingdocumentitem,
+               gl~partnercompany,
+               gl~clearingaccountingdocument,
+               gl~clearingdocfiscalyear,
+               gl~clearingdate,
+               hdr~xblnr,
+               hdr~bktxt,
+               cc~bukrs AS arcc,
+               gl~transactioncurrency,
+               gl~amountintransactioncurrency,
+               gl~companycodecurrency,
+               gl~amountincompanycodecurrency,
+               gl~postingdate,
+               gl~documentdate,
+               gl~accountingdocumenttype,
+               gl~documentitemtext
+         FROM i_glaccountlineitemrawdata WITH PRIVILEGED ACCESS AS gl
+         INNER JOIN bkpf AS hdr ON gl~companycode = hdr~bukrs AND
+                                   gl~accountingdocument = hdr~belnr AND
+                                   gl~fiscalyear = hdr~gjahr
+         INNER JOIN t001 AS cc ON gl~partnercompany = cc~rcomp
+         FOR ALL ENTRIES IN @lt_invref_paydata
+         WHERE gl~sourceledger               = @lc_0l AND
+               gl~accountingdocumenttype     IN @gt_rng_blart AND
+               gl~companycode                = @lt_invref_paydata-rbukrs AND
+               gl~accountingdocument         = @lt_invref_paydata-rebzg  AND
+               gl~fiscalyear                 = @lt_invref_paydata-rebzj  AND
+               gl~accountingdocumentitem     = @lt_invref_paydata-rebzz  AND
+               gl~financialaccounttype       = @lc_k
+         INTO TABLE @DATA(lt_ap_invdata).
+        IF sy-subrc = 0.
+          "1) Collect keys already in target
+          lt_keys = VALUE #(
+            FOR r IN ct_apdata
+            ( companycode                = r-companycode
+              accountingdocument         = r-accountingdocument
+              fiscalyear                 = r-fiscalyear ) ).
+
+          "2) Append only rows that are not present (by key)
+          LOOP AT lt_ap_invdata ASSIGNING FIELD-SYMBOL(<p>).
+            IF NOT line_exists( lt_keys[
+                  companycode                = <p>-companycode
+                  accountingdocument         = <p>-accountingdocument
+                  fiscalyear                 = <p>-fiscalyear ] ).
+
+              DATA(ls_invref_py) = VALUE #( lt_invref_paydata[
+                                            rbukrs = <p>-companycode
+                                            rebzg  = <p>-accountingdocument
+                                            rebzj  = <p>-fiscalyear
+                                            rebzz  = <p>-accountingdocumentitem ] OPTIONAL ).
+              IF ls_invref_py IS NOT INITIAL.
+                <p>-clearingaccountingdocument = ls_invref_py-belnr.
+                <p>-clearingdocfiscalyear = ls_invref_py-gjahr.
+                <p>-clearingdate = ls_invref_py-budat.
+                ls_apdata = CORRESPONDING #( <p> ).
+                ls_apdata-reference = <p>-xblnr.
+                APPEND ls_apdata TO ct_apdata.
+                CLEAR: ls_apdata.
+
+                INSERT VALUE ty_key(
+                  companycode                = <p>-companycode
+                  accountingdocument         = <p>-accountingdocument
+                  fiscalyear                 = <p>-fiscalyear ) INTO TABLE lt_keys.
+              ENDIF.
+            ENDIF.
+          ENDLOOP.
+
+          "3. Recalculate the Number of AP Invoices per Payment one more time because of new
+          "   Addition of AP Invoices
+          "Now Calculate the Number of AP Invoices Per Payment Document
+          LOOP AT ct_apdata ASSIGNING FIELD-SYMBOL(<apdata>)
+            GROUP BY ( clearingaccountingdocument = <apdata>-clearingaccountingdocument
+                       clearingdocfiscalyear      = <apdata>-clearingdocfiscalyear
+                       size = GROUP SIZE ) ASCENDING
+            ASSIGNING FIELD-SYMBOL(<numgroup>).
+
+            " Update all records in group with count
+            LOOP AT GROUP <numgroup> ASSIGNING FIELD-SYMBOL(<member>).
+              <member>-numapinv = <numgroup>-size.
+            ENDLOOP.
+          ENDLOOP.
+
+        ENDIF.
+      ENDIF.
+    ENDIF.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD GET_AR_DATA
+*&---------------------------------------------------------------------*
+* 1. Find the AR Invoices against the AP Invoices
+* 2. Matching Condition:
+*     AP Company Code = AR Company Code
+*     AP Reference = AR Document Number
+*     AP Doc Fiscal Year = AR Doc Fiscal Year
+*                 and
+*     AP Company Code = AR Company Code
+*     AP Reference = AR Document Number
+*     AP Doc Fiscal Year = AR Doc Fiscal Year
+* 3. Find the AR Invoices first with AP Ref = AR Doc + Year, if not found
+*    Then, AP Ref = AP Doc, if still not found, then AP Ref = AR Ref + Year
+*    If still not found, then AP Ref = AR Ref. If found, then derive the
+*    corresponding AP Payment.
+* 4. Summerize the All the AR Invoice Amounts for a particular AP Payment
+*----------------------------------------------------------------------*
+
+  METHOD get_ar_data.
+
+    DATA: ls_arsum TYPE ty_ar_appayment_sum,
+          lt_arsum TYPE tt_ar_appayment_sum.
+
+    DATA: lt_ardata  TYPE tt_ardata,
+          ls_ardata1 TYPE ty_ardata.
+
+    DATA: lv_amounttc TYPE acdoca-wsl,
+          lv_amountcc TYPE acdoca-hsl.
+
+    "Step 2 -- Find the AR Data against the AP Payment Data
+    IF gt_apdata[] IS NOT INITIAL.
+      "Step 2.1: -- Find the AR Invoices against AP Invoices -
+      "First get the Data when Matching Cond: AP Ref = AR Document No
+      SELECT gl~sourceledger,
+             gl~companycode,
+             gl~accountingdocument,
+             gl~fiscalyear,
+             gl~ledgergllineitem,
+             gl~partnercompany,
+             gl~customer,
+             gl~glaccount,
+             gl~accountingdocumentitem,
+             gl~clearingaccountingdocument,
+             gl~clearingdocfiscalyear,
+             gl~clearingdate,
+             gl~transactioncurrency,
+             gl~amountintransactioncurrency,
+             gl~companycodecurrency,
+             gl~amountincompanycodecurrency,
+             gl~postingdate,
+             gl~documentdate,
+             gl~accountingdocumenttype,
+             gl~documentitemtext,
+             hdr~xblnr
+        FROM i_glaccountlineitemrawdata WITH PRIVILEGED ACCESS AS gl INNER JOIN bkpf AS hdr
+        ON gl~companycode = hdr~bukrs AND gl~accountingdocument = hdr~belnr AND gl~fiscalyear = hdr~gjahr
+        FOR ALL ENTRIES IN @gt_apdata
+        WHERE gl~sourceledger = @lc_0l AND
+              gl~companycode = @gt_apdata-arcc AND
+              gl~accountingdocument = @gt_apdata-reference AND
+              gl~customer IN @s_kunnr AND
+              gl~financialaccounttype = @lc_d
+        INTO TABLE @DATA(lt_ar_invdata).
+      IF sy-subrc = 0.
+        "Check for Split Documents and do summerization
+        LOOP AT lt_ar_invdata INTO DATA(ls_artmp) GROUP BY (
+          companycode = ls_artmp-companycode accountingdocument = ls_artmp-accountingdocument
+          fiscalyear = ls_artmp-fiscalyear accountingdocumentitem = ls_artmp-accountingdocumentitem ) ASCENDING
+          ASSIGNING FIELD-SYMBOL(<argrp>).
+          CLEAR: lv_amounttc, lv_amountcc.
+          LOOP AT GROUP <argrp> INTO DATA(arrow).
+            ls_ardata1 = CORRESPONDING #( arrow ).
+            lv_amounttc = arrow-amountintransactioncurrency + lv_amounttc.
+            lv_amountcc = arrow-amountincompanycodecurrency + lv_amountcc.
+          ENDLOOP.
+          APPEND ls_ardata1 TO lt_ardata.
+          CLEAR: ls_ardata1.
+        ENDLOOP.
+      ENDIF.
+
+      CLEAR: lt_ar_invdata.
+      "Now get the Data when Matching Cond: AP Ref = AR Ref
+      SELECT gl~sourceledger,
+             gl~companycode,
+             gl~accountingdocument,
+             gl~fiscalyear,
+             gl~ledgergllineitem,
+             gl~partnercompany,
+             gl~customer,
+             gl~glaccount,
+             gl~accountingdocumentitem,
+             gl~clearingaccountingdocument,
+             gl~clearingdocfiscalyear,
+             gl~clearingdate,
+             gl~transactioncurrency,
+             gl~amountintransactioncurrency,
+             gl~companycodecurrency,
+             gl~amountincompanycodecurrency,
+             gl~postingdate,
+             gl~documentdate,
+             gl~accountingdocumenttype,
+             gl~documentitemtext,
+             hdr~xblnr
+        FROM i_glaccountlineitemrawdata WITH PRIVILEGED ACCESS AS gl INNER JOIN bkpf AS hdr
+        ON gl~companycode = hdr~bukrs AND gl~accountingdocument = hdr~belnr AND gl~fiscalyear = hdr~gjahr
+        FOR ALL ENTRIES IN @gt_apdata
+        WHERE gl~sourceledger = @lc_0l AND
+              gl~companycode = @gt_apdata-arcc AND
+              hdr~xblnr = @gt_apdata-xblnr AND
+              gl~customer IN @s_kunnr AND
+              gl~financialaccounttype = @lc_d
+        INTO TABLE @lt_ar_invdata.
+      IF sy-subrc = 0.
+        LOOP AT lt_ar_invdata INTO ls_artmp GROUP BY (
+          companycode = ls_artmp-companycode accountingdocument = ls_artmp-accountingdocument
+          fiscalyear = ls_artmp-fiscalyear accountingdocumentitem = ls_artmp-accountingdocumentitem ) ASCENDING
+          ASSIGNING <argrp>.
+          CLEAR: lv_amounttc, lv_amountcc.
+          LOOP AT GROUP <argrp> INTO arrow.
+            ls_ardata1 = CORRESPONDING #( arrow ).
+            lv_amounttc = arrow-amountintransactioncurrency + lv_amounttc.
+            lv_amountcc = arrow-amountincompanycodecurrency + lv_amountcc.
+          ENDLOOP.
+          APPEND ls_ardata1 TO lt_ardata.
+          CLEAR: ls_ardata1.
+        ENDLOOP.
+      ENDIF.
+
+      SORT lt_ardata BY companycode accountingdocument fiscalyear.
+      DELETE ADJACENT DUPLICATES FROM lt_ardata COMPARING companycode accountingdocument fiscalyear .
+
+      "Step 2.2: -- Check if the AR invoices are cleared, in that Case exclude the AP Invoices also
+      SORT gt_apdata BY companycode accountingdocument fiscalyear.
+      LOOP AT lt_ardata ASSIGNING FIELD-SYMBOL(<lfs_ar>).
+        "Step 3 : Respective AP Invoice - First check with AP Ref = AR DOC + Fiscal Year
+        DATA(ls_apdata) = VALUE #( gt_apdata[ arcc = <lfs_ar>-companycode
+                                      reference = <lfs_ar>-accountingdocument
+                                      fiscalyear = <lfs_ar>-fiscalyear ] OPTIONAL ).
+        IF ls_apdata IS INITIAL.
+          "Step 3.2 : If No AP Invoice Found - then check with AP Ref = AR DOC without Fiscal Year
+          CLEAR: ls_apdata.
+          ls_apdata = VALUE #( gt_apdata[ arcc = <lfs_ar>-companycode
+                                        reference = <lfs_ar>-accountingdocument ] OPTIONAL ).
+          IF ls_apdata IS INITIAL.
+            "Step 3.3 : Respective AP Invoice - First check with AP Ref = AR Ref + Fiscal Year
+            CLEAR: ls_apdata.
+            ls_apdata = VALUE #( gt_apdata[ arcc = <lfs_ar>-companycode
+                                            xblnr = <lfs_ar>-xblnr
+                                            fiscalyear = <lfs_ar>-fiscalyear ] OPTIONAL ).
+            IF ls_apdata IS INITIAL.
+              "Step 3.4 : If No AP Invoice Found - then check with AP Ref = AR Ref without Fiscal Year
+              CLEAR: ls_apdata.
+              ls_apdata = VALUE #( gt_apdata[ arcc = <lfs_ar>-companycode
+                                              xblnr = <lfs_ar>-xblnr ] OPTIONAL ).
+            ENDIF.
+          ENDIF.
+        ENDIF.
+        IF ls_apdata IS NOT INITIAL.
+          <lfs_ar>-appaymentdocument = ls_apdata-clearingaccountingdocument.
+          <lfs_ar>-appaymentyear = ls_apdata-clearingdocfiscalyear.
+          <lfs_ar>-appaymentccode = ls_apdata-companycode.
+        ENDIF.
+      ENDLOOP.
+
+      "Step 2.3: -- Populate the Final Open AR Invoice Data
+
+      "Prepare the Table with Total Amount in TC per AP Payment Document & Total No. of Open Inv
+      DATA(lv_arinv_count) = 0.
+      LOOP AT lt_ardata INTO DATA(ls_ar1)
+        GROUP BY ( appaymentccode = ls_ar1-appaymentccode
+                   appaymentdocument = ls_ar1-appaymentdocument
+                   appaymentyear = ls_ar1-appaymentyear
+        ) ASCENDING
+        ASSIGNING FIELD-SYMBOL(<group>).
+
+        ls_arsum = CORRESPONDING #( <group> ).
+
+        DATA(ls_appay) = VALUE #( gt_paydata[ rbukrs = ls_arsum-appaymentccode
+                                                belnr = ls_arsum-appaymentdocument
+                                                gjahr = ls_arsum-appaymentyear ] OPTIONAL ).
+
+        LOOP AT GROUP <group> INTO DATA(row).
+          "If the AR Invoice is already cleared - Do not add the Amounts
+          IF row-clearingaccountingdocument IS INITIAL.
+            IF ls_appay-rwcur IS NOT INITIAL AND ls_appay-rwcur NE row-transactioncurrency.
+              DATA(lv_amount) = convert_amount( EXPORTING iv_amt = row-amountintransactioncurrency
+                                                    iv_fcur = row-transactioncurrency
+                                                    iv_lcur = ls_appay-rwcur ).
+            ELSE.
+              lv_amount = row-amountintransactioncurrency.
+            ENDIF.
+            ls_arsum-totalamountperpaytc = ls_arsum-totalamountperpaytc + lv_amount.
+
+            "Calculate the Number of Open AR Invoices per Payment Document
+            lv_arinv_count = lv_arinv_count + 1.
+            ls_arsum-numarinv = lv_arinv_count.
+          ENDIF.
+          ls_arsum-appaymenttc = ls_appay-rwcur.
+        ENDLOOP.
+
+        APPEND ls_arsum TO lt_arsum.
+        CLEAR: ls_arsum, lv_arinv_count.
+      ENDLOOP.
+
+      gt_ardata = VALUE #( FOR ls IN lt_ardata
+                       LET ls_arsum1 = VALUE #( lt_arsum[
+                                      appaymentccode = ls-appaymentccode
+                                      appaymentdocument = ls-appaymentdocument
+                                      appaymentyear = ls-appaymentyear ] OPTIONAL )
+                       IN
+                       ( VALUE #( BASE CORRESPONDING #( ls )
+                                  totalamountperpaytc = ls_arsum1-totalamountperpaytc
+                                  totalamountperpaycc = ls_arsum1-totalamountperpaycc
+                                  numarinv            = ls_arsum1-numarinv ) ) ).
+
+    ENDIF.
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD GET_EBS_DATA
+*&---------------------------------------------------------------------*
+* 1. Find the First and Last Posting Date +/- Horizon Date to build a
+*    Date Range of EBS Payments Posting Date.
+* 2. If any of the AP Payment Doc does not have Bank details derived,
+*    Then find the EBS Docs with Range of the Posting Date and Company Code.
+*    If all the AP Payments have the Bank derived, then use Offsetting Account also.
+* 3. Find if all the EBS Documents have Payment Notes maintained.
+* 3. Get all Open EBS Data and Populate into GT_EBSDATA
+*----------------------------------------------------------------------*
+
+  METHOD get_ebs_data.
+
+    DATA: lv_start_date TYPE acdoca-budat,
+          lv_end_date   TYPE acdoca-budat,
+          lv_date       TYPE budat.
+
+    DATA: lt_rng_pobcc             TYPE RANGE OF bukrs,
+          lt_rng_offsettingaccount TYPE RANGE OF hkont.
+
+    DATA: lt_febre     TYPE tt_febre,
+          ls_febre     TYPE ty_febre,
+          lt_ebs_assig TYPE tt_febre,
+          lt_ebsdata   TYPE tt_ebsdata.
+
+    DATA: lv_ref14 TYPE string,
+          lv_inv   TYPE string.
+
+    IF gt_paydata[] IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    IF gt_apdata[] IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    "Find the earliest and latest AP Payment Posting Date with Horizon
+    LOOP AT gt_paydata ASSIGNING FIELD-SYMBOL(<lfs_ap>).
+      IF lv_start_date IS INITIAL AND lv_end_date IS INITIAL.
+        lv_start_date = <lfs_ap>-budat - s_horz-low.
+        lv_end_date = <lfs_ap>-budat + s_horz-low.
+      ENDIF.
+      lv_date = <lfs_ap>-budat - s_horz-low.
+      IF lv_start_date GT lv_date.
+        lv_start_date = lv_date.
+      ENDIF.
+      lv_date = <lfs_ap>-budat + s_horz-low.
+      IF lv_end_date LT lv_date.
+        lv_end_date = lv_date.
+      ENDIF.
+
+      IF <lfs_ap>-hkont IS NOT INITIAL.
+        "Populate the Offsetting Account (BANKN_GL) determined for AP Payment
+        APPEND VALUE #( sign = 'I' option = 'EQ' low = <lfs_ap>-hkont )
+                                            TO lt_rng_offsettingaccount.
+      ELSE.
+        "There is atleast one Records for which Bank details not found
+        DATA(lv_no_bank_gl_found) = abap_true.
+      ENDIF.
+    ENDLOOP.
+
+    SORT: lt_rng_offsettingaccount BY low.
+    DELETE ADJACENT DUPLICATES FROM: lt_rng_offsettingaccount COMPARING low.
+
+    "Step 3.1 : If no AP Invoice found, no need to get EBS Data
+    IF gt_apdata[] IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    "If there is Atleast one AP Payment document exists where Bank not derived.
+    "In that Case Find all EBS without Offsetting Account
+    IF lv_no_bank_gl_found = abap_true.
+      SELECT gl~sourceledger,
+             gl~companycode,
+             gl~accountingdocument,
+             gl~fiscalyear,
+             gl~accountingdocumenttype,
+             gl~postingdate,
+             gl~documentdate,
+             gl~glaccount,
+             gl~debitcreditcode,
+             gl~assignmentreference,
+             gl~offsettingaccount,
+             gl~transactioncurrency,
+             gl~amountintransactioncurrency,
+             gl~companycodecurrency,
+             gl~amountincompanycodecurrency,
+             gl~documentitemtext
+          FROM i_glaccountlineitemrawdata WITH PRIVILEGED ACCESS AS gl
+          WHERE gl~sourceledger = @lc_0l AND
+                gl~companycode IN @gt_rng_arccpob AND "pobcc AND
+                gl~isreversal IS INITIAL AND gl~isreversed IS INITIAL AND
+                gl~isopenitemmanaged = @lc_x AND
+                gl~accountingdocumenttype = @lc_z1 AND
+                gl~debitcreditcode = @lc_h AND
+                gl~clearingdate IS INITIAL AND
+                gl~glaccount IN @s_hkont AND
+                gl~postingdate BETWEEN @lv_start_date AND @lv_end_date
+         INTO TABLE @DATA(lt_ebs_data).
+      IF sy-subrc = 0.
+        APPEND LINES OF VALUE tt_ebsdata( FOR ls_ebs1 IN lt_ebs_data ( CORRESPONDING #( ls_ebs1 ) ) )
+             TO lt_ebsdata.
+      ENDIF.
+    ELSE.
+      "If All the AP Payment Documents have the Bank data derived, then use Offsetting Accounting
+      SELECT gl~sourceledger,
+             gl~companycode,
+             gl~accountingdocument,
+             gl~fiscalyear,
+             gl~accountingdocumenttype,
+             gl~postingdate,
+             gl~documentdate,
+             gl~glaccount,
+             gl~debitcreditcode,
+             gl~assignmentreference,
+             gl~offsettingaccount,
+             gl~transactioncurrency,
+             gl~amountintransactioncurrency,
+             gl~companycodecurrency,
+             gl~amountincompanycodecurrency,
+             gl~documentitemtext
+          FROM i_glaccountlineitemrawdata WITH PRIVILEGED ACCESS AS gl
+          WHERE gl~sourceledger = @lc_0l AND
+                gl~companycode IN @gt_rng_arccpob AND "pobcc AND
+                gl~offsettingaccount IN @lt_rng_offsettingaccount AND
+                gl~isreversal IS INITIAL AND gl~isreversed IS INITIAL AND
+                gl~isopenitemmanaged = @lc_x AND
+                gl~accountingdocumenttype = @lc_z1 AND
+                gl~debitcreditcode = @lc_h AND
+                gl~clearingdate IS INITIAL AND
+                gl~glaccount IN @s_hkont AND
+                gl~postingdate BETWEEN @lv_start_date AND @lv_end_date
+         INTO TABLE @lt_ebs_data.
+      IF sy-subrc = 0.
+        APPEND LINES OF VALUE tt_ebsdata( FOR ls_ebs2 IN lt_ebs_data ( CORRESPONDING #( ls_ebs2 ) ) )
+             TO lt_ebsdata.
+      ENDIF.
+    ENDIF.
+
+    "Now Find the EBS Payment Notes -- To Check if the AP Payment Document is referenced
+    LOOP AT lt_ebsdata INTO DATA(ls_ebs).
+      ls_febre-kukey = ls_ebs-assignmentreference+0(8).
+      ls_febre-esnum = ls_ebs-assignmentreference+8(5).
+      IF ls_febre-kukey IS NOT INITIAL AND ls_febre-esnum IS NOT INITIAL.
+        APPEND ls_febre TO lt_ebs_assig.
+      ENDIF.
+      CLEAR: ls_febre.
+    ENDLOOP.
+
+    SORT lt_ebs_assig BY kukey esnum.
+    IF lt_ebs_assig[] IS NOT INITIAL.
+      SELECT kukey, esnum, rsnum, vwezw FROM febre
+        FOR ALL ENTRIES IN @lt_ebs_assig
+        WHERE kukey = @lt_ebs_assig-kukey AND
+              esnum = @lt_ebs_assig-esnum
+        INTO TABLE @lt_febre.
+      IF sy-subrc = 0.
+        SORT lt_febre BY kukey esnum.
+        LOOP AT lt_febre ASSIGNING FIELD-SYMBOL(<lfs_febre>).
+          "Step 1: Find the AP Payment Document in Payment Notes
+          CLEAR: lv_ref14, lv_inv.
+          FIND REGEX 'YOUR REF\s*=\s*([0-9]{14})' IN <lfs_febre>-vwezw SUBMATCHES lv_ref14.
+          IF sy-subrc = 0.
+            <lfs_febre>-appaymentccode   = lv_ref14+0(4).
+            <lfs_febre>-appaymentdocument = lv_ref14+4(10).
+            <lfs_febre>-match = abap_true.
+          ENDIF.
+
+          IF <lfs_febre>-match = abap_false.
+            "Step 2: Find the AP Invoice in Payment Notes
+            " Match everything after INV until a space or end of string
+            FIND REGEX 'INV\s*(\S+)' IN <lfs_febre>-vwezw SUBMATCHES lv_inv.
+            IF sy-subrc = 0.
+              <lfs_febre>-apinvref = lv_inv.
+              <lfs_febre>-match = abap_true.
+            ENDIF.
+          ENDIF.
+        ENDLOOP.
+        DELETE lt_febre WHERE match = abap_false. " IS INITIAL.
+      ENDIF.
+    ENDIF.
+
+    "Step 3.2. Populate EBS Data
+    gt_ebsdata = VALUE #( FOR ls IN lt_ebsdata
+                          LET ls_febre1 = VALUE #( lt_febre[ kukey = ls-assignmentreference+0(8)
+                                                            esnum = ls-assignmentreference+8(5) ] OPTIONAL )
+                        IN (
+                          VALUE #( BASE CORRESPONDING #( ls )
+                                   appaymentdocument = ls_febre1-appaymentdocument
+                                   appaymentccode = ls_febre1-appaymentccode
+                                   apinvref  = ls_febre1-apinvref )
+                          ) ).
+
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      CONVERT_AMOUNT
+*&---------------------------------------------------------------------*
+* Convert the Amount into Local Currency (Incoming)
+*----------------------------------------------------------------------*
+  METHOD convert_amount.
+    CALL FUNCTION 'CONVERT_AMOUNT_TO_CURRENCY'
+      EXPORTING
+        date             = sy-datum
+        foreign_currency = iv_fcur
+        foreign_amount   = iv_amt
+        local_currency   = iv_lcur
+      IMPORTING
+        local_amount     = rv_amt
+      EXCEPTIONS
+        error            = 1
+        OTHERS           = 2.
+    IF sy-subrc <> 0.
+* Implement suitable error handling here
+    ENDIF.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD OUTPUT_RESULT
+*&---------------------------------------------------------------------*
+* 1. Populate the Final Output Table GT_OUTPUT based on AP,AR and EBS data
+* 2. For Active Run (Batch or Online) Post the AR Clearing Document for the
+*    AP, AR and EBS Matching data.
+* 3. Send Email with the Output as an attachment.
+* 4. File Download - Excel File on PC or AL11 based on User Selection.
+*----------------------------------------------------------------------*
+  METHOD output_result.
+
+    me->populate_final_data( ).
+
+    "Check if the Program is running on Background
+    DATA(lv_bgmode) = COND flag( WHEN sy-batch = abap_true THEN sy-batch ELSE cl_mmim_debug_control=>background_process( ) ).
+    IF cb_mode = abap_false AND
+        lv_bgmode = abap_true.
+
+      me->post_document( CHANGING ct_output = gt_output ).
+
+    ENDIF.
+
+    "If ALV Display is selected
+    IF cb_alv = abap_true.
+      IF lv_bgmode = abap_false.
+        me->display_output( ).
+      ELSE.
+        me->display_output_list( ).
+      ENDIF.
+    ENDIF.
+
+    "If Test Mode is false and File Path Provided
+    IF cb_file = abap_true.
+      IF rb_pc = abap_true AND p_path1 IS NOT INITIAL.
+        me->pc_file_download( ).
+      ELSEIF rb_af = abap_true AND p_path2 IS NOT INITIAL.
+        me->appl_file_download( ).
+      ENDIF.
+    ENDIF.
+
+    "If Email is checked and Email IDs provided
+    IF cb_of = abap_true.
+      IF s_email[] IS NOT INITIAL.
+        "Send the Email with Output as Attachment
+        me->send_email( ).
+      ENDIF.
+    ENDIF.
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD POPULATE_FINAL_DATA
+*&---------------------------------------------------------------------*
+* 1. For every AP Payment Document.
+* 2. Find the EBS Posting within the selected Horizon. If the Bank data derived,
+*    Then check if AP Doc = Doc mentioned in EBS Payment Note and Offsetting Account
+*    is matching. If the Bank data not found, then do not check offsetting account.
+* 3. Check AP Payment Amount = EBS Amount for Matching and within Horizon.
+* 4. Loop through every AP Invoice against the AP Payment.
+*    Populate the AP Payment Details
+*    Find and Populate matching AR Invoice. If found, then Compare:
+*    AP Payment Amount = Summerization of AR Invoices Amounts per payment doc
+*    AP Invoice Amount = AR Invoice Amount
+* 5. Populate the EBS Document Details
+* 6. Check if Multiple EBS Document is matching
+* 7. Set GT_OUTPUT-ACTION = 'X', only for those records which has the
+*    Matching AP and AR Docs and a single matching EBS Docs. This will help
+*    to Post Clearing Documents for those records only.
+*----------------------------------------------------------------------*
+  METHOD populate_final_data.
+
+    DATA: ls_output     TYPE ty_output,
+          lt_output_ebs TYPE tt_output.
+    DATA: lv_amount           TYPE acdoca-hsl.
+
+    SORT: gt_apdata BY companycode clearingaccountingdocument clearingdocfiscalyear accountingdocument,
+          gt_ebsdata BY companycode offsettingaccount.
+
+    "Check if the Program is running in background or online mode
+    DATA(lv_bgmode) = COND flag( WHEN sy-batch = abap_true THEN sy-batch ELSE cl_mmim_debug_control=>background_process( ) ).
+    "Compare with AP Payment with EBS
+    " 1: AR Company Code of AP = Company Code of EBS Doc
+    " 2: GL Account of the Bank from AP Docs = Offsetting Account of EBS Docs
+    " 3: Posting Date of the AP Document = Posting Date of the EBS Document within ( +/- ) Horizon Date
+    " 4: If the AP Payment does not have Bank, then do not check Offsetting Account.
+
+    LOOP AT gt_paydata INTO DATA(ls_paydata).
+      "First Check the EBS Data
+      "Step 1: If the Bank Account is already Derived for AP Payment Document, then check with Offsetting Account
+      IF ls_paydata-hkont IS NOT INITIAL.
+        "Step 1.a : First Check the EBS Data if the Payment Notes is Matching with AP Payment
+        find_matching_ebs( EXPORTING iv_chk_offset = abap_true
+                                     iv_chk_paydoc = abap_true
+                                     iv_chk_invref = abap_false
+                                     is_paydata = ls_paydata
+                           IMPORTING et_output_ebs = lt_output_ebs
+                           CHANGING  ct_ebsdata = gt_ebsdata ).
+        IF lt_output_ebs[] IS INITIAL.
+          "Step 1.b : Secondly Check the EBS Data if the Invoice Ref in EBS Payment Notes
+          "is Matching with Only Single AP Invoice Reference of the Payment Document
+          find_matching_ebs( EXPORTING iv_chk_offset = abap_true
+                                       iv_chk_paydoc = abap_false
+                                       iv_chk_invref = abap_true
+                                       is_paydata = ls_paydata
+                             IMPORTING et_output_ebs = lt_output_ebs
+                             CHANGING  ct_ebsdata = gt_ebsdata ).
+          IF lt_output_ebs[] IS INITIAL.
+            "Step 1.c : If No matching EBS Found for Payment Notes, then check without Payment Notes
+            find_matching_ebs( EXPORTING iv_chk_offset = abap_true
+                                         iv_chk_paydoc = abap_false
+                                         iv_chk_invref = abap_false
+                                         is_paydata = ls_paydata
+                               IMPORTING et_output_ebs = lt_output_ebs
+                               CHANGING ct_ebsdata = gt_ebsdata ).
+          ENDIF.
+        ENDIF.
+      ELSE.
+        "Step 2: If the Bank Account is not derived for AP Payment Document, then do not check offsetting Account
+        "Step 2.a : First Check the EBS Data if the Payment Doc in EBS Payment Notes is Matching with AP Payment
+        find_matching_ebs( EXPORTING iv_chk_offset = abap_false
+                                     iv_chk_paydoc = abap_true
+                                     iv_chk_invref = abap_false
+                                     is_paydata = ls_paydata
+                           IMPORTING et_output_ebs = lt_output_ebs
+                           CHANGING  ct_ebsdata = gt_ebsdata ).
+        IF lt_output_ebs[] IS INITIAL.
+          "Step 2.b : Secondly Check the EBS Data if the Invoice Ref in EBS Payment Notes
+          "is Matching with Only Single AP Invoice Reference of the Payment Document
+          find_matching_ebs( EXPORTING iv_chk_offset = abap_true
+                                       iv_chk_paydoc = abap_false
+                                       iv_chk_invref = abap_true
+                                       is_paydata = ls_paydata
+                             IMPORTING et_output_ebs = lt_output_ebs
+                             CHANGING  ct_ebsdata = gt_ebsdata ).
+          IF lt_output_ebs[] IS INITIAL.
+            "Step 2.c : If No matching EBS Found for Payment Notes, then check without Payment Notes
+            find_matching_ebs( EXPORTING iv_chk_offset = abap_false
+                                         iv_chk_paydoc = abap_false
+                                         iv_chk_invref = abap_false
+                                         is_paydata = ls_paydata
+                               IMPORTING et_output_ebs = lt_output_ebs
+                               CHANGING  ct_ebsdata = gt_ebsdata ).
+          ENDIF.
+        ENDIF.
+      ENDIF.
+
+      "Comparison based on AP and AR:
+      " 1: AR Company Code of AP Doc = Company Code of AR Doc
+      " 2: Reference Number of AP Doc = Document Number of AR Doc
+      " 3: Fiscal Year of AP Doc = Fiscal Year of the AR Doc
+
+      "Now Check the AP Invoices
+      READ TABLE gt_apdata WITH KEY companycode = ls_paydata-rbukrs
+                                    clearingaccountingdocument = ls_paydata-belnr
+                                    clearingdocfiscalyear = ls_paydata-gjahr BINARY SEARCH
+                           TRANSPORTING NO FIELDS.
+      IF sy-subrc = 0.
+        DATA(lv_tabix) = sy-tabix.
+        LOOP AT gt_apdata ASSIGNING FIELD-SYMBOL(<lfs_ap>) FROM lv_tabix.
+          IF <lfs_ap>-companycode = ls_paydata-rbukrs AND
+             <lfs_ap>-clearingaccountingdocument = ls_paydata-belnr AND
+             <lfs_ap>-clearingdocfiscalyear = ls_paydata-gjahr.
+
+            "Now Populate the AP Invoice Details
+            ls_output-apcompanycode = <lfs_ap>-companycode.
+            ls_output-apaccountingdocument = <lfs_ap>-accountingdocument.
+            ls_output-apfiscalyear = <lfs_ap>-fiscalyear.
+            "Trading Partner value shall be without Leading Zeros
+            ls_output-aptradingpartner = <lfs_ap>-partnercompany.
+            SHIFT ls_output-aptradingpartner LEFT DELETING LEADING '0'.
+            ls_output-supplier = <lfs_ap>-supplier.
+            ls_output-apaccountingdocumenttype = <lfs_ap>-accountingdocumenttype.
+            ls_output-apreference = <lfs_ap>-xblnr.
+            ls_output-aptransactioncurrency = <lfs_ap>-transactioncurrency.
+            ls_output-apamountintransactioncurrency = <lfs_ap>-amountintransactioncurrency.
+            ls_output-apcompanycodecurrency = <lfs_ap>-companycodecurrency.
+            ls_output-apamountincompanycodecurrency = <lfs_ap>-amountincompanycodecurrency.
+            ls_output-apdocumentitemtext = <lfs_ap>-documentitemtext.
+            ls_output-appostingdate = <lfs_ap>-postingdate.
+            ls_output-apdocumentdate = <lfs_ap>-documentdate.
+            ls_output-arcompanycode = <lfs_ap>-arcc.
+
+            ls_output-numapinv = <lfs_ap>-numapinv. "Add the Number of AP Invoices Per Payment Doc
+
+            "Now Check the Corresponding AR Invoices - With Document NO & Year
+            DATA(ls_ardata) = VALUE #( gt_ardata[ companycode = <lfs_ap>-arcc
+                                                  accountingdocument = <lfs_ap>-reference
+                                                  fiscalyear = <lfs_ap>-fiscalyear ] OPTIONAL ).
+
+            IF ls_ardata IS INITIAL.
+              "Check with Document NO and without Fiscal Year
+              ls_ardata = VALUE #( gt_ardata[ companycode = <lfs_ap>-arcc
+                                              accountingdocument = <lfs_ap>-reference ] OPTIONAL ).
+
+              IF ls_ardata IS INITIAL.
+                "Check with Reference and Year
+                ls_ardata = VALUE #( gt_ardata[ companycode = <lfs_ap>-arcc
+                                                xblnr = <lfs_ap>-xblnr
+                                                fiscalyear = <lfs_ap>-fiscalyear ] OPTIONAL ).
+
+                IF ls_ardata IS INITIAL.
+                  "Check AR Invoices with Reference
+                  ls_ardata = VALUE #( gt_ardata[ companycode = <lfs_ap>-arcc
+                                                  xblnr = <lfs_ap>-xblnr ] OPTIONAL ).
+                ENDIF.
+              ENDIF.
+            ENDIF.
+
+            "If AR Invoice Found, then Populate the AR Invoice Data
+            IF ls_ardata IS NOT INITIAL.
+              ls_output-arcompanycode =  ls_ardata-companycode.
+              ls_output-artradingpartner = ls_ardata-partnercompany.
+              SHIFT ls_output-artradingpartner LEFT DELETING LEADING '0'.
+              ls_output-araccountingdocument = ls_ardata-accountingdocument.
+              ls_output-arfiscalyear = ls_ardata-fiscalyear.
+              ls_output-customer = ls_ardata-customer.
+              ls_output-araccountingdocumenttype = ls_ardata-accountingdocumenttype.
+              ls_output-artransactioncurrency = ls_ardata-transactioncurrency.
+              ls_output-aramountintransactioncurrency = ls_ardata-amountintransactioncurrency.
+              ls_output-arcompanycodecurrency = ls_ardata-companycodecurrency.
+              ls_output-aramountincompanycodecurrency = ls_ardata-amountincompanycodecurrency.
+              ls_output-ardocumentitemtext = ls_ardata-documentitemtext.
+
+              ls_output-arclearingccode = ls_ardata-companycode.
+              ls_output-arclearingaccountingdocument = ls_ardata-clearingaccountingdocument.
+              ls_output-arclearingdocfiscalyear = ls_ardata-clearingdocfiscalyear.
+              ls_output-arclearingdate = ls_ardata-clearingdate.
+
+              ls_output-numarinv = ls_ardata-numarinv. "Add the Number of Open AR Invoices Per Payment Doc
+
+              CLEAR: lv_amount.
+              IF <lfs_ap>-transactioncurrency NE ls_ardata-transactioncurrency.
+                lv_amount = convert_amount( EXPORTING iv_amt = ls_ardata-amountintransactioncurrency
+                                                      iv_fcur = ls_ardata-transactioncurrency
+                                                      iv_lcur = <lfs_ap>-transactioncurrency ).
+              ELSE.
+                lv_amount = ls_ardata-amountintransactioncurrency.
+              ENDIF.
+
+              "Check if every Individual AP Invoice Amount = AR Invoice Amount
+              IF abs( <lfs_ap>-amountintransactioncurrency ) NE abs( lv_amount ).
+                ls_output-comments = ls_comment-text4. "Payment Differences in AR / AP
+                ls_output-action = abap_false.
+                DATA(lv_inv_matched) = abap_false.
+              ELSE.
+                lv_inv_matched = abap_true.
+              ENDIF.
+              CLEAR: lv_amount.
+
+              "Check if the Total AR Invoice Amount against the Payment is a Match with the
+              "AP Payment Amount
+              IF lv_inv_matched = abap_true.
+                IF abs( ls_paydata-wsl ) NE abs( ls_ardata-totalamountperpaytc ).
+                  ls_output-comments = ls_comment-text4. "Payment Differences in AR / AP
+                  ls_output-action = abap_false.
+                  lv_inv_matched = abap_false.
+                ELSE.
+                  lv_inv_matched = abap_true.
+                ENDIF.
+              ENDIF.
+            ENDIF.
+
+            "Now Check if the Matching EBS Already found for this AP Payment
+            DATA(lv_ebs_no) = lines( lt_output_ebs ).
+            IF lv_ebs_no > 0.
+              LOOP AT lt_output_ebs ASSIGNING FIELD-SYMBOL(<lfs_output_ebs>).
+                "Populate the AP Payment Data
+                "In case of ZV Docs, populate the Paying Company Code
+                IF ls_paydata-bvorg IS NOT INITIAL. "blart = lc_zv.
+                  ls_output-paymentccode = ls_paydata-apccpob. "COND #( WHEN lv_apccpob IS NOT INITIAL THEN lv_apccpob ELSE ls_paydata-rbukrs ).
+                ELSE.
+                  ls_output-paymentccode = ls_paydata-rbukrs.
+                ENDIF.
+                ls_output-paymentdocument = ls_paydata-belnr.
+                ls_output-paymentfiscalyear = ls_paydata-gjahr.
+                ls_output-paymentpostingdate = ls_paydata-budat.
+                ls_output-pyaccountingdocumenttype = ls_paydata-blart.
+                ls_output-pycrosscompno = ls_paydata-bvorg.
+                ls_output-pytransactioncurrency = ls_paydata-rwcur.
+                ls_output-pyamountintransactioncurrency = ls_paydata-wsl.
+                ls_output-pycompanycodecurrency = ls_paydata-rhcur.
+                ls_output-pyamountincompanycodecurrency = ls_paydata-hsl.
+                ls_output-runon = ls_paydata-laufd.
+                ls_output-id_identification = ls_paydata-laufi.
+                "Populate the EBS Statement Data
+                ls_output-ebscompanycode = <lfs_output_ebs>-ebscompanycode.
+                ls_output-ebsaccountingdocument = <lfs_output_ebs>-ebsaccountingdocument.
+                ls_output-ebsfiscalyear         = <lfs_output_ebs>-ebsfiscalyear.
+                ls_output-ebsaccountingdocumenttype = <lfs_output_ebs>-ebsaccountingdocumenttype.
+                ls_output-ebstransactioncurrency     = <lfs_output_ebs>-ebstransactioncurrency.
+                ls_output-ebsamountintransactioncurrency = <lfs_output_ebs>-ebsamountintransactioncurrency.
+                ls_output-ebscompanycodecurrency         = <lfs_output_ebs>-ebscompanycodecurrency.
+                ls_output-ebsamountincompanycodecurrency = <lfs_output_ebs>-ebsamountincompanycodecurrency.
+                ls_output-ebspostingdate                 = <lfs_output_ebs>-ebspostingdate.
+                ls_output-ebsdebitcreditcode             = <lfs_output_ebs>-ebsdebitcreditcode.
+                ls_output-ebsglaccount                   = <lfs_output_ebs>-ebsglaccount.
+                ls_output-ebsoffsettingaccount           = <lfs_output_ebs>-ebsoffsettingaccount.
+                ls_output-ebsassignmentreference         = <lfs_output_ebs>-ebsassignmentreference.
+                ls_output-ebsdocumentitemtext            = <lfs_output_ebs>-ebsdocumentitemtext.
+
+                "If Only one Single Matching EBS Found
+                IF lv_ebs_no = 1.
+                  "If the Matching AR Invoice Found
+                  IF lv_inv_matched = abap_true.
+                    ls_output-comments = ls_comment-text1.  "To be Clear
+                    ls_output-action = abap_true.
+                    "For Background Mode Select the Line
+                    IF lv_bgmode = abap_true.
+                      ls_output-sel = lc_x.
+                    ENDIF.
+                  ELSE.
+                    "No Matching AR Invoice Found
+                    ls_output-comments = ls_comment-text2.  "EBS Found, AR Inv Unreconciled
+                    ls_output-action = abap_false.
+                  ENDIF.
+                  APPEND ls_output TO gt_output.
+                  "If Multiple Matching EBS Found
+                ELSEIF lv_ebs_no > 1.
+                  "If the Matching AR Invoice Found
+                  IF lv_inv_matched = abap_true.
+                    ls_output-comments = ls_comment-text7.  "Multiple EBS found, AR invoice Reconciled
+                    "For Online Mode, For Multiple Matching EBS + AR Reconciled Items will appear as Selectable
+                    IF lv_bgmode = abap_true.
+                      ls_output-action = abap_false.
+                    ELSE.
+                      ls_output-action = abap_true. "abap_false.
+                    ENDIF.
+                  ELSE.
+                    "No Matching AR Invoice Found
+                    ls_output-comments = ls_comment-text8.  "Multiple EBS found, AR invoice Unreconciled
+                    ls_output-action = abap_false.
+                  ENDIF.
+                  APPEND ls_output TO gt_output.
+                ENDIF.
+              ENDLOOP.
+              CLEAR: ls_output.
+            ELSE.
+
+              "Populate the AP Payment Data
+              IF ls_paydata-bvorg IS NOT INITIAL.
+                ls_output-paymentccode = ls_paydata-apccpob.
+              ELSE.
+                ls_output-paymentccode = ls_paydata-rbukrs.
+              ENDIF.
+              ls_output-paymentdocument = ls_paydata-belnr.
+              ls_output-paymentfiscalyear = ls_paydata-gjahr.
+              ls_output-paymentpostingdate = ls_paydata-budat.
+              ls_output-pyaccountingdocumenttype = ls_paydata-blart.
+              ls_output-pycrosscompno = ls_paydata-bvorg.
+              ls_output-pytransactioncurrency = ls_paydata-rwcur.
+              ls_output-pyamountintransactioncurrency = ls_paydata-wsl.
+              ls_output-pycompanycodecurrency = ls_paydata-rhcur.
+              ls_output-pyamountincompanycodecurrency = ls_paydata-hsl.
+              ls_output-runon = ls_paydata-laufd.
+              ls_output-id_identification = ls_paydata-laufi.
+
+              "No Matching EBS found for this AP Payment Document
+              "If the Matching AR Invoice Found
+              IF lv_inv_matched = abap_true.
+                ls_output-comments = ls_comment-text3.  "No EBS found, AR invoice Reconciled
+                ls_output-action = abap_false.
+              ELSE.
+                "No Matching AR Invoice Found
+                ls_output-comments = ls_comment-text5.  "No EBS found, AR invoice Unreconciled
+                ls_output-action = abap_false.
+              ENDIF.
+              APPEND ls_output TO gt_output.
+              CLEAR: ls_output.
+            ENDIF.
+          ELSE.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+      ELSE.
+        "No AP Invoice Found
+      ENDIF.
+      "No Clear EBS Data, Work Areas
+      CLEAR: lt_output_ebs, ls_output, lv_inv_matched. "lv_apccpob.
+    ENDLOOP.
+    CLEAR: gt_apdata, gt_ardata, gt_ebsdata, gt_paydata.
+
+    "Consolidate the Output
+    consolidate_output( ).
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD CONSOLIDATE_OUTPUT
+*&---------------------------------------------------------------------*
+* 1. Consolidate the Output
+* 2. Re-calculate the Number of AR Invoice Per Payment Document
+*&---------------------------------------------------------------------*
+  METHOD consolidate_output.
+
+    LOOP AT gt_output ASSIGNING FIELD-SYMBOL(<ls_out>)
+      GROUP BY ( paymentccode      = <ls_out>-paymentccode
+                 paymentdocument   = <ls_out>-paymentdocument
+                 paymentfiscalyear = <ls_out>-paymentfiscalyear )
+      ASSIGNING FIELD-SYMBOL(<grp>).
+
+      "Collect AR docs existing in the group (ignore initial)
+      DATA(lt_ar_docs) = VALUE string_table(
+                           FOR <gline> IN GROUP <grp>
+                           WHERE ( araccountingdocument IS NOT INITIAL AND
+                                   arclearingaccountingdocument IS INITIAL )
+                           ( CONV string( <gline>-araccountingdocument ) ) ).
+
+      "Keep DISTINCT AR docs:
+      SORT lt_ar_docs.
+      DELETE ADJACENT DUPLICATES FROM lt_ar_docs.
+
+      DATA(lv_numarinv) = lines( lt_ar_docs ).
+
+      "Write the same total back to ALL rows of the group (even blank AR doc rows)
+      LOOP AT GROUP <grp> ASSIGNING FIELD-SYMBOL(<row>).
+        <row>-numarinv = lv_numarinv.
+      ENDLOOP.
+
+    ENDLOOP.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD FIND_MATCHING_EBS
+*&---------------------------------------------------------------------*
+* 1. For every AP Payment Document.
+* 2. Find the EBS Posting within the selected Horizon. If the Bank data derived,
+*    Then check if AP Doc = Doc mentioned in EBS Payment Note and Offsetting Account
+*    is matching. If the Bank data not found, then do not check offsetting account.
+* 3. Check AP Payment Amount = EBS Amount for Matching and within Horizon.
+*&---------------------------------------------------------------------*
+  METHOD find_matching_ebs.
+
+    DATA: ls_output     TYPE ty_output,
+          lt_output_ebs TYPE tt_output.
+    DATA: lv_amount           TYPE acdoca-hsl.
+
+    DATA: lv_ebs_matched TYPE flag.
+
+    "If the Offsetting needs to be checked
+    IF iv_chk_offset = abap_true.
+      READ TABLE ct_ebsdata WITH KEY companycode = is_paydata-arccpob "arcc
+                               offsettingaccount = is_paydata-hkont
+                      BINARY SEARCH TRANSPORTING NO FIELDS.
+      IF sy-subrc = 0.
+        "EBS Found, Now Check if the Horizon, Amounts and No of Docuemts
+        DATA(lv_tabix) = sy-tabix.
+        LOOP AT ct_ebsdata ASSIGNING FIELD-SYMBOL(<lfs_ebs>) FROM lv_tabix.
+          IF <lfs_ebs>-companycode = is_paydata-arccpob AND "arcc AND
+             <lfs_ebs>-offsettingaccount = is_paydata-hkont.
+            "If the EBS already used, do not consider this EBS Doc
+            IF <lfs_ebs>-used = abap_true.
+              CONTINUE.
+            ENDIF.
+            CLEAR: lv_ebs_matched.
+            "Check if the Payment Notes needs to be checked
+            IF iv_chk_paydoc = abap_true.
+              "Check if the AP Payment Document is Matching with the mentioned
+              "Document Number in EBS Payment Notes
+              "If Not matching then check the next document
+              IF <lfs_ebs>-appaymentdocument = is_paydata-belnr AND
+                 <lfs_ebs>-appaymentccode = is_paydata-rbukrs.
+                "If the Matching found on the Payment Note, then do further checks
+                lv_ebs_matched = abap_true.
+              ELSE.
+                "Check the Next Record
+                lv_ebs_matched = abap_false.
+                CONTINUE.
+              ENDIF.
+            ENDIF.
+
+            "Check if the Payment Notes have the AP Invoice Reference mentioned and is
+            "Matching with the only single AP Invoice Reference of the Payment Document
+            IF iv_chk_invref = abap_true.
+              "1. Read the only single AP Invoice against the Payment Document
+              DATA(ls_apinv) = VALUE ty_apdata( gt_apdata[ companycode = is_paydata-rbukrs
+                                                           clearingaccountingdocument = is_paydata-belnr
+                                                           clearingdocfiscalyear = is_paydata-gjahr ] OPTIONAL ).
+              "2. Check the Payment document has only one AP Invoice, If not, check the next record
+              IF CONV i( ls_apinv-numapinv ) = 1.
+                "3.a. Now Check if the AP Invoice Reference is Matching (First check with Full Value)
+                IF <lfs_ebs>-apinvref = ls_apinv-xblnr.
+                  "If Found, do the further checking.
+                  lv_ebs_matched = abap_true.
+                  "If not found, then only check the first 10 digit is
+                  "Matching with the AP Invoice Reference Number
+                ELSEIF <lfs_ebs>-apinvref+0(10) = ls_apinv-xblnr.
+                  lv_ebs_matched = abap_true.
+                ELSE.
+                  "If this also does not match, then check the next record
+                  lv_ebs_matched = abap_false.
+                  CONTINUE.
+                ENDIF.
+              ELSE.
+                CONTINUE.
+              ENDIF.
+            ENDIF.
+
+            "Check the Horizon with the AP Payment Posting Date
+            DATA(lv_day_diff) = COND i( WHEN <lfs_ebs>-postingdate >= is_paydata-budat
+                            THEN <lfs_ebs>-postingdate - is_paydata-budat
+                            ELSE is_paydata-budat - <lfs_ebs>-postingdate ).
+
+            "If the EBS within the Horizon
+            IF lv_day_diff LE s_horz-low.
+              CLEAR: lv_amount.
+              "It finds a EBS Posting within the Horizon
+              "Now check the Amounts -
+              "1. EBS Payment Amount shall Match with the Payment Amount
+              IF <lfs_ebs>-transactioncurrency NE is_paydata-rwcur.
+                lv_amount = convert_amount( EXPORTING iv_amt = <lfs_ebs>-amountintransactioncurrency
+                                                      iv_fcur = <lfs_ebs>-transactioncurrency
+                                                      iv_lcur = is_paydata-rwcur ).
+              ELSE.
+                lv_amount = <lfs_ebs>-amountintransactioncurrency.
+              ENDIF.
+
+              "If the EBS is a exact Match with the AP Payment Amount and with the Posting Date
+              "Horizon, then collect the EBS Records
+              IF abs( is_paydata-wsl ) = abs( lv_amount ).
+                lv_ebs_matched = abap_true.
+              ENDIF.
+
+              "If EBS Matching Found then
+              IF lv_ebs_matched = abap_true.
+                ls_output-ebscompanycode = <lfs_ebs>-companycode.
+                ls_output-ebsaccountingdocument = <lfs_ebs>-accountingdocument.
+                ls_output-ebsfiscalyear         = <lfs_ebs>-fiscalyear.
+                ls_output-ebsaccountingdocumenttype = <lfs_ebs>-accountingdocumenttype.
+                ls_output-ebstransactioncurrency     = <lfs_ebs>-transactioncurrency.
+                ls_output-ebsamountintransactioncurrency = <lfs_ebs>-amountintransactioncurrency.
+                ls_output-ebscompanycodecurrency         = <lfs_ebs>-companycodecurrency.
+                ls_output-ebsamountincompanycodecurrency = <lfs_ebs>-amountincompanycodecurrency.
+                ls_output-ebspostingdate                 = <lfs_ebs>-postingdate.
+                ls_output-ebsdebitcreditcode             = <lfs_ebs>-debitcreditcode.
+                ls_output-ebsglaccount                   = <lfs_ebs>-glaccount.
+                ls_output-ebsoffsettingaccount           = <lfs_ebs>-offsettingaccount.
+                ls_output-ebsassignmentreference         = <lfs_ebs>-assignmentreference.
+                ls_output-ebsdocumentitemtext            = <lfs_ebs>-documentitemtext.
+
+                APPEND ls_output TO et_output_ebs.
+                "Clear the Particular EBS data so that it can be used once only
+*                CLEAR: <lfs_ebs>. "-amountintransactioncurrency.
+                <lfs_ebs>-used = abap_true.
+                CLEAR: lv_ebs_matched.
+              ENDIF.
+            ELSE.
+              "EBS is not within Horizon, check the next record
+            ENDIF.
+          ELSE.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+      ENDIF.
+    ELSE.
+      READ TABLE ct_ebsdata WITH KEY companycode = is_paydata-arccpob "arcc
+                      BINARY SEARCH TRANSPORTING NO FIELDS.
+      IF sy-subrc = 0.
+        "EBS Found, Now Check if the Horizon, Amounts and No of Docuemts
+        lv_tabix = sy-tabix.
+        LOOP AT ct_ebsdata ASSIGNING <lfs_ebs> FROM lv_tabix.
+          IF <lfs_ebs>-companycode = is_paydata-arccpob. "arcc.
+            "If the EBS already used, do not consider this EBS Doc
+            IF <lfs_ebs>-used = abap_true.
+              CONTINUE.
+            ENDIF.
+            CLEAR: lv_ebs_matched.
+            "Check if the Payment Notes needs to be checked
+            IF iv_chk_paydoc = abap_true.
+              "Check if the AP Payment Document is Matching with the mentioned
+              "Document Number in EBS Payment Notes
+              "If Not matching then check the next document
+              IF <lfs_ebs>-appaymentdocument = is_paydata-belnr AND
+                 <lfs_ebs>-appaymentccode = is_paydata-rbukrs.
+                "If the Matching found on the Payment Note, then do further checks
+                lv_ebs_matched = abap_true.
+              ELSE.
+                "Check the Next Record
+                CONTINUE.
+              ENDIF.
+            ENDIF.
+
+            "Check if the Payment Notes have the AP Invoice Reference mentioned and is
+            "Matching with the only single AP Invoice Reference of the Payment Document
+            IF iv_chk_invref = abap_true.
+              "1. Read the only single AP Invoice against the Payment Document
+              CLEAR: ls_apinv.
+              ls_apinv = VALUE ty_apdata( gt_apdata[ companycode = is_paydata-rbukrs
+                                                           clearingaccountingdocument = is_paydata-belnr
+                                                           clearingdocfiscalyear = is_paydata-gjahr ] OPTIONAL ).
+              "2. Check the Payment document has only one AP Invoice, If not, check the next record
+              IF CONV i( ls_apinv-numapinv ) = 1.
+                "3.a. Now Check if the AP Invoice Reference is Matching (First check with Full Value)
+                IF <lfs_ebs>-apinvref = ls_apinv-xblnr.
+                  "If Found, do the further checking.
+                  lv_ebs_matched = abap_true.
+                  "If not found, then only check the first 10 digit is
+                  "Matching with the AP Invoice Reference Number
+                ELSEIF <lfs_ebs>-apinvref+0(10) = ls_apinv-xblnr.
+                  lv_ebs_matched = abap_true.
+                ELSE.
+                  "If this also does not match, then check the next record
+                  lv_ebs_matched = abap_false.
+                  CONTINUE.
+                ENDIF.
+              ELSE.
+                CONTINUE.
+              ENDIF.
+            ENDIF.
+
+            "Check the Horizon with the AP Payment Posting Date
+            lv_day_diff = COND i( WHEN <lfs_ebs>-postingdate >= is_paydata-budat
+                            THEN <lfs_ebs>-postingdate - is_paydata-budat
+                            ELSE is_paydata-budat - <lfs_ebs>-postingdate ).
+
+            "If the EBS within the Horizon
+            IF lv_day_diff LE s_horz-low.
+              CLEAR: lv_amount.
+              "It finds a EBS Posting within the Horizon
+              "Now check the Amounts -
+              "1. EBS Payment Amount shall Match with the Payment Amount
+              IF <lfs_ebs>-transactioncurrency NE is_paydata-rwcur.
+                lv_amount = convert_amount( EXPORTING iv_amt = <lfs_ebs>-amountintransactioncurrency
+                                                      iv_fcur = <lfs_ebs>-transactioncurrency
+                                                      iv_lcur = is_paydata-rwcur ).
+              ELSE.
+                lv_amount = <lfs_ebs>-amountintransactioncurrency.
+              ENDIF.
+
+              "If the EBS is a exact Match with the AP Payment Amount and with the Posting Date
+              "Horizon, then collect the EBS Records
+              IF abs( is_paydata-wsl ) = abs( lv_amount ).
+                lv_ebs_matched = abap_true.
+              ENDIF.
+
+              IF lv_ebs_matched = abap_true.
+                ls_output-ebscompanycode = <lfs_ebs>-companycode.
+                ls_output-ebsaccountingdocument = <lfs_ebs>-accountingdocument.
+                ls_output-ebsfiscalyear         = <lfs_ebs>-fiscalyear.
+                ls_output-ebsaccountingdocumenttype = <lfs_ebs>-accountingdocumenttype.
+                ls_output-ebstransactioncurrency     = <lfs_ebs>-transactioncurrency.
+                ls_output-ebsamountintransactioncurrency = <lfs_ebs>-amountintransactioncurrency.
+                ls_output-ebscompanycodecurrency         = <lfs_ebs>-companycodecurrency.
+                ls_output-ebsamountincompanycodecurrency = <lfs_ebs>-amountincompanycodecurrency.
+                ls_output-ebspostingdate                 = <lfs_ebs>-postingdate.
+                ls_output-ebsdebitcreditcode             = <lfs_ebs>-debitcreditcode.
+                ls_output-ebsglaccount                   = <lfs_ebs>-glaccount.
+                ls_output-ebsoffsettingaccount           = <lfs_ebs>-offsettingaccount.
+                ls_output-ebsassignmentreference         = <lfs_ebs>-assignmentreference.
+                ls_output-ebsdocumentitemtext            = <lfs_ebs>-documentitemtext.
+
+                APPEND ls_output TO et_output_ebs.
+                "Clear the Particular EBS data so that it can be used once only
+*                CLEAR: <lfs_ebs>. "-amountintransactioncurrency.
+                <lfs_ebs>-used = abap_true.
+                CLEAR: lv_ebs_matched.
+              ENDIF.
+
+            ELSE.
+              "EBS is not within Horizon, check the next record
+            ENDIF.
+          ELSE.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+      ENDIF.
+
+    ENDIF.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD DISPLAY_OUTPUT_LIST
+*&---------------------------------------------------------------------*
+* Display the ALV List for Background Run
+*----------------------------------------------------------------------*
+  METHOD display_output_list.
+
+    prepare_alv_grid( ).
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD DISPLAY_OUTPUT
+*&---------------------------------------------------------------------*
+* Call Screen 9001 to display the ALV Grid
+*----------------------------------------------------------------------*
+  METHOD display_output.
+
+    CALL SCREEN 9001.
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD PREPARE_ALV_GRID
+*&---------------------------------------------------------------------*
+* 1. Prepare the ALV Layout, Variant, Field Catalog and Intiate the ALV
+*    Objects (Container, Grid and Events).
+* 2. Column CELL_STYLE helps to identify which rows will be selectable.
+* 3. Modify the GT_OUTPUT with CELL_STYLE, so that only records with ACTION = 'X'
+*    i.e. Ready to Clear, are appeared as Selectable records.
+*----------------------------------------------------------------------*
+  METHOD prepare_alv_grid.
+
+    DATA: lt_toolbar     TYPE ui_functions,
+          lwa_toolbar    TYPE ui_func,
+          lo_alv_handler TYPE REF TO lcl_event_handler,
+          ls_stable      TYPE lvc_s_stbl.
+
+    DATA: lt_output TYPE tt_output.
+    DATA:
+      lt_f4 TYPE lvc_t_f4,
+      ls_f4 TYPE lvc_s_f4.
+
+    CLEAR gs_variant.
+    gs_variant-report = sy-repid.
+    gs_variant-variant = p_var.
+
+    "Re-arrange the Display Order, The Records which can gets cleared shall appear on the Top
+    "and the Remaining shall appear later
+    lt_output[] = gt_output[].
+    SORT lt_output BY action DESCENDING
+                apcompanycode  ASCENDING
+                paymentdocument    ASCENDING.
+    gt_output = VALUE #( FOR <output> IN lt_output (
+                          VALUE #( BASE CORRESPONDING #( <output> )
+                          cell_style = VALUE #(
+                          ( fieldname = 'SEL'
+                            style     = COND #(
+                              WHEN <output>-action = abap_true
+                              THEN cl_gui_alv_grid=>mc_style_enabled
+                              ELSE cl_gui_alv_grid=>mc_style_disabled ) ) )
+                               ) ) ).
+
+    "Layout
+    gs_layout-zebra      = abap_true.
+    gs_layout-cwidth_opt = abap_true.
+    gs_layout-no_merging = ''. "abap_false.
+    gs_layout-sel_mode   = 'D'.  " Cell selection mode
+    gs_layout-stylefname = 'CELL_STYLE'. " Enable cell styling
+    gs_layout-ctab_fname = 'CELL_COLOR'. " For Cell Color
+
+*-- Build Field Catalog
+    DATA(lv_bgmode) = COND flag( WHEN sy-batch = abap_true THEN sy-batch ELSE cl_mmim_debug_control=>background_process( ) ).
+    "In Test Mode is Selected
+    IF cb_mode = abap_true.
+      DATA(lt_fcat) = build_fcat( EXPORTING it_output = gt_output iv_act = 'DISPLAY' ).
+      "When the Program is running in Background
+    ELSEIF lv_bgmode = abap_true.
+      lt_fcat = build_fcat( EXPORTING it_output = gt_output iv_act = 'BATCH' ).
+      "In Dialog Mode, when the Test Mode is Off
+    ELSE.
+      lt_fcat = build_fcat( EXPORTING it_output = gt_output iv_act = 'ACTIVE' ).
+    ENDIF.
+
+    "For Online Mode
+    IF lv_bgmode = abap_false.
+      IF go_cust_container IS INITIAL.
+        CREATE OBJECT go_cust_container
+          EXPORTING
+            container_name = gv_container.
+
+        CREATE OBJECT go_grid
+          EXPORTING
+            i_parent = go_cust_container.
+
+*-- Toolbar Exclusions common for all modes
+        REFRESH lt_toolbar.
+        lwa_toolbar = cl_gui_alv_grid=>mc_fc_check.
+        APPEND lwa_toolbar TO lt_toolbar.
+        lwa_toolbar = cl_gui_alv_grid=>mc_fc_loc_delete_row.
+        APPEND lwa_toolbar TO lt_toolbar.
+        lwa_toolbar = cl_gui_alv_grid=>mc_fc_graph.
+        APPEND lwa_toolbar TO lt_toolbar.
+        lwa_toolbar = cl_gui_alv_grid=>mc_fc_info.
+        APPEND lwa_toolbar TO lt_toolbar.
+        lwa_toolbar = cl_gui_alv_grid=>mc_fc_loc_undo.
+        APPEND lwa_toolbar TO lt_toolbar.
+        lwa_toolbar = cl_gui_alv_grid=>mc_fc_loc_append_row.
+        APPEND lwa_toolbar TO lt_toolbar.
+        lwa_toolbar = cl_gui_alv_grid=>mc_fc_loc_cut.
+        APPEND lwa_toolbar TO lt_toolbar.
+        lwa_toolbar = cl_gui_alv_grid=>mc_fc_loc_copy.
+        APPEND lwa_toolbar TO lt_toolbar.
+        lwa_toolbar = cl_gui_alv_grid=>mc_fc_loc_copy_row.
+        APPEND lwa_toolbar TO lt_toolbar.
+        lwa_toolbar = cl_gui_alv_grid=>mc_fc_loc_insert_row.
+        APPEND lwa_toolbar TO lt_toolbar.
+        lwa_toolbar = cl_gui_alv_grid=>mc_fc_loc_paste.
+        APPEND lwa_toolbar TO lt_toolbar.
+        lwa_toolbar = cl_gui_alv_grid=>mc_fc_loc_paste_new_row.
+        APPEND lwa_toolbar TO lt_toolbar.
+
+        lo_alv_handler = NEW lcl_event_handler( ).
+        SET HANDLER lo_alv_handler->handle_data_changed             FOR go_grid.
+
+        SET HANDLER lo_alv_handler->m_handle_toolbar                FOR go_grid.
+        SET HANDLER lo_alv_handler->m_handle_user_command           FOR go_grid.
+
+        go_grid->register_edit_event( i_event_id = cl_gui_alv_grid=>mc_evt_modified ).
+        go_grid->register_edit_event( i_event_id = cl_gui_alv_grid=>mc_evt_enter ).
+
+        CALL METHOD go_grid->set_table_for_first_display
+          EXPORTING
+            is_layout            = gs_layout
+            it_toolbar_excluding = lt_toolbar
+            is_variant           = gs_variant
+            i_default            = 'X'
+            i_save               = 'A'
+          CHANGING
+            it_fieldcatalog      = lt_fcat
+            it_outtab            = gt_output.
+
+      ELSE.
+*-- Refresh Layout
+        CALL METHOD go_grid->set_frontend_layout
+          EXPORTING
+            is_layout = gs_layout.
+
+        CALL METHOD go_grid->set_frontend_fieldcatalog
+          EXPORTING
+            it_fieldcatalog = lt_fcat.
+
+        CALL METHOD go_grid->set_variant
+          EXPORTING
+            is_variant = gs_variant
+            i_save     = 'A'.
+
+*-- Refresh ALV Grid Output
+        ls_stable-row = abap_true.
+        ls_stable-col = abap_true.
+        CALL METHOD go_grid->refresh_table_display
+          EXPORTING
+            is_stable      = ls_stable
+            i_soft_refresh = abap_true
+          EXCEPTIONS
+            finished       = 1
+            OTHERS         = 2.
+        IF sy-subrc NE 0.
+          MESSAGE ID sy-msgid TYPE sy-msgty NUMBER sy-msgno
+                     WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4.
+        ENDIF.
+
+      ENDIF.
+
+      "Background Mode.
+    ELSE.
+
+      CALL FUNCTION 'REUSE_ALV_LIST_DISPLAY'
+        EXPORTING
+          i_callback_program = sy-repid
+          is_layout          = CORRESPONDING slis_layout_alv( gs_layout )
+          it_fieldcat        = CORRESPONDING slis_t_fieldcat_alv( lt_fcat )
+          is_variant         = gs_variant
+        TABLES
+          t_outtab           = gt_output
+        EXCEPTIONS
+          program_error      = 1
+          OTHERS             = 2.
+      IF sy-subrc <> 0.
+* Implement suitable error handling here
+      ENDIF.
+
+    ENDIF.
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD BUILD_FCAT
+*&---------------------------------------------------------------------*
+* Build ALV Field Catalog
+*----------------------------------------------------------------------*
+  METHOD build_fcat.
+    DATA: lr_tab  TYPE REF TO cl_abap_tabledescr,
+          lr_line TYPE REF TO cl_abap_structdescr,
+          lt_comp TYPE cl_abap_structdescr=>component_table,
+          ls_comp LIKE LINE OF lt_comp,
+          ls_fcat TYPE lvc_s_fcat.
+
+    CLEAR rt_fcat.
+
+    TRY.
+        lr_tab  ?= cl_abap_tabledescr=>describe_by_data( it_output ).
+        lr_line ?= lr_tab->get_table_line_type( ).
+        lt_comp  = lr_line->get_components( ).
+
+        LOOP AT lt_comp INTO ls_comp.
+          CLEAR ls_fcat.
+          ls_fcat-fieldname  = ls_comp-name.
+
+          IF ls_fcat-fieldname = 'ACTION'.
+            CONTINUE.
+          ENDIF.
+
+          IF iv_act EQ 'DISPLAY'.
+            CASE ls_fcat-fieldname.
+              WHEN 'SEL'.
+                CONTINUE.
+              WHEN 'CLEARDOC'.
+                CONTINUE.
+            ENDCASE.
+          ENDIF.
+
+          IF iv_act EQ 'BATCH'.
+            CASE ls_fcat-fieldname.
+              WHEN 'SEL'.
+                CONTINUE.
+            ENDCASE.
+          ENDIF.
+
+          CASE ls_comp-name.
+            WHEN 'PAYMENTCCODE'.
+              ls_fcat-coltext   = 'AP Payment Company Code'(c51).
+              ls_fcat-scrtext_s = 'AP Payment Company Code'(c51).
+              ls_fcat-scrtext_m = 'AP Payment Company Code'(c51).
+              ls_fcat-scrtext_l = 'AP Payment Company Code'(c51).
+            WHEN 'PAYMENTDOCUMENT'.
+              ls_fcat-coltext   = 'AP Payment document number'(c01).
+              ls_fcat-scrtext_s = 'AP Payment document number'(c01).
+              ls_fcat-scrtext_m = 'AP Payment document number'(c01).
+              ls_fcat-scrtext_l = 'AP Payment document number'(c01).
+            WHEN 'PAYMENTFISCALYEAR'.
+              ls_fcat-coltext   = 'AP Payment Year'(c52).
+              ls_fcat-scrtext_s = 'AP Payment Year'(c52).
+              ls_fcat-scrtext_m = 'AP Payment Year'(c52).
+              ls_fcat-scrtext_l = 'AP Payment Year'(c52).
+            WHEN 'PAYMENTPOSTINGDATE'.
+              ls_fcat-coltext   = 'AP Payment Posting Date'(c53).
+              ls_fcat-scrtext_s = 'AP Payment Posting Date'(c53).
+              ls_fcat-scrtext_m = 'AP Payment Posting Date'(c53).
+              ls_fcat-scrtext_l = 'AP Payment Posting Date'(c53).
+            WHEN 'PYACCOUNTINGDOCUMENTTYPE'.
+              ls_fcat-coltext   = 'Payment Doc. Type'(c02).
+              ls_fcat-scrtext_s = 'Payment Doc. Type'(c02).
+              ls_fcat-scrtext_m = 'Payment Doc. Type'(c02).
+              ls_fcat-scrtext_l = 'Payment Doc. Type'(c02).
+            WHEN 'PYCROSSCOMPNO'.
+              ls_fcat-coltext   = 'Payment Cross-Comp No'(c59).
+              ls_fcat-scrtext_s = 'Payment Cross-Comp No'(c59).
+              ls_fcat-scrtext_m = 'Payment Cross-Comp No'(c59).
+              ls_fcat-scrtext_l = 'Payment Cross-Comp No'(c59).
+            WHEN 'NUMAPINV'.
+              ls_fcat-coltext   = 'No. of Items Paid-AP'(c60).
+              ls_fcat-scrtext_s = 'No. of Items Paid-AP'(c60).
+              ls_fcat-scrtext_m = 'No. of Items Paid-AP'(c60).
+              ls_fcat-scrtext_l = 'No. of Items Paid-AP'(c60).
+            WHEN 'NUMARINV'.
+              ls_fcat-coltext   = 'No. of Items Paid-AR(Unclear)'(c61).
+              ls_fcat-scrtext_s = 'No. of Items Paid-AR(Unclear)'(c61).
+              ls_fcat-scrtext_m = 'No. of Items Paid-AR(Unclear)'(c61).
+              ls_fcat-scrtext_l = 'No. of Items Paid-AR(Unclear)'(c61).
+            WHEN 'APCOMPANYCODE'.
+              ls_fcat-coltext   = 'AP Company Code'(c03).
+              ls_fcat-scrtext_s = 'AP Company Code'(c03).
+              ls_fcat-scrtext_m = 'AP Company Code'(c03).
+              ls_fcat-scrtext_l = 'AP Company Code'(c03).
+            WHEN 'APTRADINGPARTNER'.
+              ls_fcat-coltext   = 'AP -Trading Partner No.'(c04).
+              ls_fcat-scrtext_s = 'AP -Trading Partner No.'(c04).
+              ls_fcat-scrtext_m = 'AP -Trading Partner No.'(c04).
+              ls_fcat-scrtext_l = 'AP -Trading Partner No.'(c04).
+            WHEN 'SUPPLIER'.
+              ls_fcat-coltext   = 'Supplier'(c05).
+              ls_fcat-scrtext_s = 'Supplier'(c05).
+              ls_fcat-scrtext_m = 'Supplier'(c05).
+              ls_fcat-scrtext_l = 'Supplier'(c05).
+            WHEN 'RUNON'.
+              ls_fcat-coltext   = 'Run On'(c06).
+              ls_fcat-scrtext_s = 'Run On'(c06).
+              ls_fcat-scrtext_m = 'Run On'(c06).
+              ls_fcat-scrtext_l = 'Run On'(c06).
+            WHEN 'ID_IDENTIFICATION'.
+              ls_fcat-coltext   = 'ID Identification'(c07).
+              ls_fcat-scrtext_s = 'ID Identification'(c07).
+              ls_fcat-scrtext_m = 'ID Identification'(c07).
+              ls_fcat-scrtext_l = 'ID Identification'(c07).
+            WHEN 'PYTRANSACTIONCURRENCY'.
+              ls_fcat-coltext   = 'Payment Doc. Currency'(c08).
+              ls_fcat-scrtext_s = 'Payment Doc. Currency'(c08).
+              ls_fcat-scrtext_m = 'Payment Doc. Currency'(c08).
+              ls_fcat-scrtext_l = 'Payment Doc. Currency'(c08).
+            WHEN 'PYAMOUNTINTRANSACTIONCURRENCY'.
+              ls_fcat-coltext   = 'Payment Doc. Curr Amount'(c09).
+              ls_fcat-scrtext_s = 'Payment Doc. Curr Amount'(c09).
+              ls_fcat-scrtext_m = 'Payment Doc. Curr Amount'(c09).
+              ls_fcat-scrtext_l = 'Payment Doc. Curr Amount'(c09).
+
+              ls_fcat-cfieldname = 'PYTRANSACTIONCURRENCY'.
+              ls_fcat-datatype   = 'CURR'.
+*              ls_fcat-do_sum     = lc_x.
+            WHEN 'PYCOMPANYCODECURRENCY'.
+              ls_fcat-coltext   = 'Payment Loc. Currency'(c10).
+              ls_fcat-scrtext_s = 'Payment Loc. Currency'(c10).
+              ls_fcat-scrtext_m = 'Payment Loc. Currency'(c10).
+              ls_fcat-scrtext_l = 'Payment Loc. Currency'(c10).
+            WHEN 'PYAMOUNTINCOMPANYCODECURRENCY'.
+              ls_fcat-coltext   = 'Payment Loc. Curr Amount'(c11).
+              ls_fcat-scrtext_s = 'Payment Loc. Curr Amount'(c11).
+              ls_fcat-scrtext_m = 'Payment Loc. Curr Amount'(c11).
+              ls_fcat-scrtext_l = 'Payment Loc. Curr Amount'(c11).
+
+              ls_fcat-cfieldname = 'PYCOMPANYCODECURRENCY'.
+              ls_fcat-datatype   = 'CURR'.
+            WHEN 'APACCOUNTINGDOCUMENTTYPE'.
+              ls_fcat-coltext   = 'AP Invoice -Doc. Type'(c12).
+              ls_fcat-scrtext_s = 'AP Invoice -Doc. Type'(c12).
+              ls_fcat-scrtext_m = 'AP Invoice -Doc. Type'(c12).
+              ls_fcat-scrtext_l = 'AP Invoice -Doc. Type'(c12).
+            WHEN 'APFISCALYEAR'.
+              ls_fcat-coltext   = 'AP Invoice-Year'(c13).
+              ls_fcat-scrtext_s = 'AP Invoice-Year'(c13).
+              ls_fcat-scrtext_m = 'AP Invoice-Year'(c13).
+              ls_fcat-scrtext_l = 'AP Invoice-Year'(c13).
+            WHEN 'APACCOUNTINGDOCUMENT'.
+              ls_fcat-coltext   = 'AP Invoice-DocumentNo'(c14).
+              ls_fcat-scrtext_s = 'AP Invoice-DocumentNo'(c14).
+              ls_fcat-scrtext_m = 'AP Invoice-DocumentNo'(c14).
+              ls_fcat-scrtext_l = 'AP Invoice-DocumentNo'(c14).
+            WHEN 'APREFERENCE'.
+              ls_fcat-coltext   = 'Reference'(c15).
+              ls_fcat-scrtext_s = 'Reference'(c15).
+              ls_fcat-scrtext_m = 'Reference'(c15).
+              ls_fcat-scrtext_l = 'Reference'(c15).
+            WHEN 'APTRANSACTIONCURRENCY'.
+              ls_fcat-coltext   = 'AP Invoice-Transaction Crcy'(c16).
+              ls_fcat-scrtext_s = 'AP Invoice-Transaction Crcy'(c16).
+              ls_fcat-scrtext_m = 'AP Invoice-Transaction Crcy'(c16).
+              ls_fcat-scrtext_l = 'AP Invoice-Transaction Crcy'(c16).
+            WHEN 'APAMOUNTINTRANSACTIONCURRENCY'.
+              ls_fcat-coltext   = 'AP Invoice-Trans. Curr. Amount'(c17).
+              ls_fcat-scrtext_s = 'AP Invoice-Trans. Curr. Amount'(c17).
+              ls_fcat-scrtext_m = 'AP Invoice-Trans. Curr. Amount'(c17).
+              ls_fcat-scrtext_l = 'AP Invoice-Trans. Curr. Amount'(c17).
+
+              ls_fcat-cfieldname = 'APTRANSACTIONCURRENCY'.
+              ls_fcat-datatype   = 'CURR'.
+
+            WHEN 'APCOMPANYCODECURRENCY'.
+              ls_fcat-coltext   = 'AP Invoice-Loc. Currency'(c18).
+              ls_fcat-scrtext_s = 'AP Invoice-Loc. Currency'(c18).
+              ls_fcat-scrtext_m = 'AP Invoice-Loc. Currency'(c18).
+              ls_fcat-scrtext_l = 'AP Invoice-Loc. Currency'(c18).
+            WHEN 'APAMOUNTINCOMPANYCODECURRENCY'.
+              ls_fcat-coltext   = 'AP Invoice-Loc. Curr. Amount'(c19).
+              ls_fcat-scrtext_s = 'AP Invoice-Loc. Curr. Amount'(c19).
+              ls_fcat-scrtext_m = 'AP Invoice-Loc. Curr. Amount'(c19).
+              ls_fcat-scrtext_l = 'AP Invoice-Loc. Curr. Amount'(c19).
+
+              ls_fcat-cfieldname = 'APCOMPANYCODECURRENCY'.
+              ls_fcat-datatype   = 'CURR'.
+            WHEN 'APDOCUMENTITEMTEXT'.
+              ls_fcat-coltext   = 'AP Invoice-Text'(c20).
+              ls_fcat-scrtext_s = 'AP Invoice-Text'(c20).
+              ls_fcat-scrtext_m = 'AP Invoice-Text'(c20).
+              ls_fcat-scrtext_l = 'AP Invoice-Text'(c20).
+            WHEN 'APPOSTINGDATE'.
+              ls_fcat-coltext   = 'AP Invoice-Posting Date'(c21).
+              ls_fcat-scrtext_s = 'AP Invoice-Posting Date'(c21).
+              ls_fcat-scrtext_m = 'AP Invoice-Posting Date'(c21).
+              ls_fcat-scrtext_l = 'AP Invoice-Posting Date'(c21).
+            WHEN 'APDOCUMENTDATE'.
+              ls_fcat-coltext   = 'AP Invoice-Document Date'(c22).
+              ls_fcat-scrtext_s = 'AP Invoice-Document Date'(c22).
+              ls_fcat-scrtext_m = 'AP Invoice-Document Date'(c22).
+              ls_fcat-scrtext_l = 'AP Invoice-Document Date'(c22).
+            WHEN 'ARCOMPANYCODE'.
+              ls_fcat-coltext   = 'AR Company Code'(c23).
+              ls_fcat-scrtext_s = 'AR Company Code'(c23).
+              ls_fcat-scrtext_m = 'AR Company Code'(c23).
+              ls_fcat-scrtext_l = 'AR Company Code'(c23).
+            WHEN 'ARTRADINGPARTNER'.
+              ls_fcat-coltext   = 'AR-Trading Partner No.'(c24).
+              ls_fcat-scrtext_s = 'AR-Trading Partner No.'(c24).
+              ls_fcat-scrtext_m = 'AR-Trading Partner No.'(c24).
+              ls_fcat-scrtext_l = 'AR-Trading Partner No.'(c24).
+            WHEN 'CUSTOMER'.
+              ls_fcat-coltext   = 'Customer'(c25).
+              ls_fcat-scrtext_s = 'Customer'(c25).
+              ls_fcat-scrtext_m = 'Customer'(c25).
+              ls_fcat-scrtext_l = 'Customer'(c25).
+            WHEN 'ARACCOUNTINGDOCUMENTTYPE'.
+              ls_fcat-coltext   = 'AR Invoice -Doc. Type'(c26).
+              ls_fcat-scrtext_s = 'AR Invoice -Doc. Type'(c26).
+              ls_fcat-scrtext_m = 'AR Invoice -Doc. Type'(c26).
+              ls_fcat-scrtext_l = 'AR Invoice -Doc. Type'(c26).
+            WHEN 'ARFISCALYEAR'.
+              ls_fcat-coltext   = 'AR Invoice-Year'(c27).
+              ls_fcat-scrtext_s = 'AR Invoice-Year'(c27).
+              ls_fcat-scrtext_m = 'AR Invoice-Year'(c27).
+              ls_fcat-scrtext_l = 'AR Invoice-Year'(c27).
+            WHEN 'ARACCOUNTINGDOCUMENT'.
+              ls_fcat-coltext   = 'AR Invoice-DocumentNo'(c28).
+              ls_fcat-scrtext_s = 'AR Invoice-DocumentNo'(c28).
+              ls_fcat-scrtext_m = 'AR Invoice-DocumentNo'(c28).
+              ls_fcat-scrtext_l = 'AR Invoice-DocumentNo'(c28).
+            WHEN 'ARTRANSACTIONCURRENCY'.
+              ls_fcat-coltext   = 'AR Invoice-Trans. Currency'(c29).
+              ls_fcat-scrtext_s = 'AR Invoice-Trans. Currency'(c29).
+              ls_fcat-scrtext_m = 'AR Invoice-Trans. Currency'(c29).
+              ls_fcat-scrtext_l = 'AR Invoice-Trans. Currency'(c29).
+            WHEN 'ARAMOUNTINTRANSACTIONCURRENCY'.
+              ls_fcat-coltext   = 'AR Invoice-Trans. Curr. Amount'(c30).
+              ls_fcat-scrtext_s = 'AR Invoice-Trans. Curr. Amount'(c30).
+              ls_fcat-scrtext_m = 'AR Invoice-Trans. Curr. Amount'(c30).
+              ls_fcat-scrtext_l = 'AR Invoice-Trans. Curr. Amount'(c30).
+
+              ls_fcat-cfieldname = 'ARTRANSACTIONCURRENCY'.
+              ls_fcat-datatype   = 'CURR'.
+
+            WHEN 'ARCOMPANYCODECURRENCY'.
+              ls_fcat-coltext   = 'AR Invoice-Loc. Currency'(c31).
+              ls_fcat-scrtext_s = 'AR Invoice-Loc. Currency'(c31).
+              ls_fcat-scrtext_m = 'AR Invoice-Loc. Currency'(c31).
+              ls_fcat-scrtext_l = 'AR Invoice-Loc. Currency'(c31).
+            WHEN 'ARAMOUNTINCOMPANYCODECURRENCY'.
+              ls_fcat-coltext   = 'AR Invoice-Loc. Curr. Amount'(c32).
+              ls_fcat-scrtext_s = 'AR Invoice-Loc. Curr. Amount'(c32).
+              ls_fcat-scrtext_m = 'AR Invoice-Loc. Curr. Amount'(c32).
+              ls_fcat-scrtext_l = 'AR Invoice-Loc. Curr. Amount'(c32).
+
+              ls_fcat-cfieldname = 'ARCOMPANYCODECURRENCY'.
+              ls_fcat-datatype   = 'CURR'.
+
+            WHEN 'ARCLEARINGCCODE'.
+              ls_fcat-coltext   = 'AR Invoice-Clearing CC'(c54).
+              ls_fcat-scrtext_s = 'AR Invoice-Clearing CC'(c54).
+              ls_fcat-scrtext_m = 'AR Invoice-Clearing CC'(c54).
+              ls_fcat-scrtext_l = 'AR Invoice-Clearing CC'(c54).
+            WHEN 'ARCLEARINGACCOUNTINGDOCUMENT'.
+              ls_fcat-coltext   = 'AR Invoice-Clearing Doc'(c55).
+              ls_fcat-scrtext_s = 'AR Invoice-Clearing Doc'(c55).
+              ls_fcat-scrtext_m = 'AR Invoice-Clearing Doc'(c55).
+              ls_fcat-scrtext_l = 'AR Invoice-Clearing Doc'(c55).
+            WHEN 'ARCLEARINGDOCFISCALYEAR'.
+              ls_fcat-coltext   = 'AR Invoice-Clearing Year'(c56).
+              ls_fcat-scrtext_s = 'AR Invoice-Clearing Year'(c56).
+              ls_fcat-scrtext_m = 'AR Invoice-Clearing Year'(c56).
+              ls_fcat-scrtext_l = 'AR Invoice-Clearing Year'(c56).
+            WHEN 'ARCLEARINGDATE'.
+              ls_fcat-coltext   = 'AR Invoice-Clearing Date'(c57).
+              ls_fcat-scrtext_s = 'AR Invoice-Clearing Date'(c57).
+              ls_fcat-scrtext_m = 'AR Invoice-Clearing Date'(c57).
+              ls_fcat-scrtext_l = 'AR Invoice-Clearing Date'(c57).
+            WHEN 'ARDOCUMENTITEMTEXT'.
+              ls_fcat-coltext   = 'AR Invoice-Text'(c33).
+              ls_fcat-scrtext_s = 'AR Invoice-Text'(c33).
+              ls_fcat-scrtext_m = 'AR Invoice-Text'(c33).
+              ls_fcat-scrtext_l = 'AR Invoice-Text'(c33).
+            WHEN 'EBSCOMPANYCODE'.
+              ls_fcat-coltext   = 'EBS Company Code'(c58).
+              ls_fcat-scrtext_s = 'EBS Company Code'(c58).
+              ls_fcat-scrtext_m = 'EBS Company Code'(c58).
+              ls_fcat-scrtext_l = 'EBS Company Code'(c58).
+            WHEN 'EBSACCOUNTINGDOCUMENT'.
+              ls_fcat-coltext   = 'EBS-DocumentNo'(c34).
+              ls_fcat-scrtext_s = 'EBS-DocumentNo'(c34).
+              ls_fcat-scrtext_m = 'EBS-DocumentNo'(c34).
+              ls_fcat-scrtext_l = 'EBS-DocumentNo'(c34).
+            WHEN 'EBSFISCALYEAR'.
+              ls_fcat-coltext   = 'EBS-Year'(c35).
+              ls_fcat-scrtext_s = 'EBS-Year'(c35).
+              ls_fcat-scrtext_m = 'EBS-Year'(c35).
+              ls_fcat-scrtext_l = 'EBS-Year'(c35).
+            WHEN 'EBSACCOUNTINGDOCUMENTTYPE'.
+              ls_fcat-coltext   = 'EBS -Doc. Type'(c36).
+              ls_fcat-scrtext_s = 'EBS -Doc. Type'(c36).
+              ls_fcat-scrtext_m = 'EBS -Doc. Type'(c36).
+              ls_fcat-scrtext_l = 'EBS -Doc. Type'(c36).
+            WHEN 'EBSTRANSACTIONCURRENCY'.
+              ls_fcat-coltext   = 'EBS-Transaction Crcy'(c37).
+              ls_fcat-scrtext_s = 'EBS-Transaction Crcy'(c37).
+              ls_fcat-scrtext_m = 'EBS-Transaction Crcy'(c37).
+              ls_fcat-scrtext_l = 'EBS-Transaction Crcy'(c37).
+            WHEN 'EBSAMOUNTINTRANSACTIONCURRENCY'.
+              ls_fcat-coltext   = 'EBS-Trans. Curr. Amount'(c38).
+              ls_fcat-scrtext_s = 'EBS-Trans. Curr. Amount'(c38).
+              ls_fcat-scrtext_m = 'EBS-Trans. Curr. Amount'(c38).
+              ls_fcat-scrtext_l = 'EBS-Trans. Curr. Amount'(c38).
+
+              ls_fcat-cfieldname = 'EBSTRANSACTIONCURRENCY'.
+              ls_fcat-datatype   = 'CURR'.
+
+            WHEN 'EBSCOMPANYCODECURRENCY'.
+              ls_fcat-coltext   = 'EBS-Local Currency'(c39).
+              ls_fcat-scrtext_s = 'EBS-Local Currency'(c39).
+              ls_fcat-scrtext_m = 'EBS-Local Currency'(c39).
+              ls_fcat-scrtext_l = 'EBS-Local Currency'(c39).
+            WHEN 'EBSAMOUNTINCOMPANYCODECURRENCY'.
+              ls_fcat-coltext   = 'EBS-Loc. Curr. Amount'(c40).
+              ls_fcat-scrtext_s = 'EBS-Loc. Curr. Amount'(c40).
+              ls_fcat-scrtext_m = 'EBS-Loc. Curr. Amount'(c40).
+              ls_fcat-scrtext_l = 'EBS-Loc. Curr. Amount'(c40).
+
+              ls_fcat-cfieldname = 'EBSCOMPANYCODECURRENCY'.
+              ls_fcat-datatype   = 'CURR'.
+
+            WHEN 'EBSPOSTINGDATE'.
+              ls_fcat-coltext   = 'EBS-Posting Date'(c41).
+              ls_fcat-scrtext_s = 'EBS-Posting Date'(c41).
+              ls_fcat-scrtext_m = 'EBS-Posting Date'(c41).
+              ls_fcat-scrtext_l = 'EBS-Posting Date'(c41).
+            WHEN 'EBSDEBITCREDITCODE'.
+              ls_fcat-coltext   = 'EBS-Debit/Credit'(c42).
+              ls_fcat-scrtext_s = 'EBS-Debit/Credit'(c42).
+              ls_fcat-scrtext_m = 'EBS-Debit/Credit'(c42).
+              ls_fcat-scrtext_l = 'EBS-Debit/Credit'(c42).
+            WHEN 'EBSGLACCOUNT'.
+              ls_fcat-coltext   = 'EBS-Subbank GL in AR CC'(c43).
+              ls_fcat-scrtext_s = 'EBS-Subbank GL in AR CC'(c43).
+              ls_fcat-scrtext_m = 'EBS-Subbank GL in AR CC'(c43).
+              ls_fcat-scrtext_l = 'EBS-Subbank GL in AR CC'(c43).
+            WHEN 'EBSOFFSETTINGACCOUNT'.
+              ls_fcat-coltext   = 'EBS-Main bank GL in AR CC'(c44).
+              ls_fcat-scrtext_s = 'EBS-Main bank GL in AR CC'(c44).
+              ls_fcat-scrtext_m = 'EBS-Main bank GL in AR CC'(c44).
+              ls_fcat-scrtext_l = 'EBS-Main bank GL in AR CC'(c44).
+            WHEN 'EBSASSIGNMENTREFERENCE'.
+              ls_fcat-coltext   = 'EBS-Assignment'(c45).
+              ls_fcat-scrtext_s = 'EBS-Assignment'(c45).
+              ls_fcat-scrtext_m = 'EBS-Assignment'(c45).
+              ls_fcat-scrtext_l = 'EBS-Assignment'(c45).
+            WHEN 'EBSDOCUMENTITEMTEXT'.
+              ls_fcat-coltext   = 'EBS -Text'(c46).
+              ls_fcat-scrtext_s = 'EBS -Text'(c46).
+              ls_fcat-scrtext_m = 'EBS -Text'(c46).
+              ls_fcat-scrtext_l = 'EBS -Text'(c46).
+            WHEN 'COMMENTS'.
+              ls_fcat-coltext   = 'Matching Result'(c47).
+              ls_fcat-scrtext_s = 'Matching Result'(c47).
+              ls_fcat-scrtext_m = 'Matching Result'(c47).
+              ls_fcat-scrtext_l = 'Matching Result'(c47).
+            WHEN 'CLEARDOC'.
+              ls_fcat-coltext   = 'Posting Message'(c48).
+              ls_fcat-scrtext_s = 'Posting Message'(c48).
+              ls_fcat-scrtext_m = 'Posting Message'(c48).
+              ls_fcat-scrtext_l = 'Posting Message'(c48).
+            WHEN 'SEL'.
+              ls_fcat-coltext   = 'Select'(c50).
+              ls_fcat-checkbox  = abap_true.  " render as checkbox
+              ls_fcat-edit      = abap_true.  " allow user to toggle
+              ls_fcat-outputlen = 5.
+            WHEN 'CELL_STYLE'.
+              ls_fcat-tech = abap_true.
+            WHEN 'CELL_COLOR'.
+              ls_fcat-tech = abap_true.
+              ls_fcat-no_out = abap_true.
+          ENDCASE.
+          ls_fcat-outputlen  = COND i( WHEN ls_comp-type->length IS NOT INITIAL
+                                       THEN ls_comp-type->length ELSE 20 ).
+
+          APPEND ls_fcat TO rt_fcat.
+        ENDLOOP.
+      CATCH cx_root INTO DATA(lx).
+
+    ENDTRY.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD USER_COMMAND_9001
+*&---------------------------------------------------------------------*
+* Handle User Command
+*----------------------------------------------------------------------*
+  METHOD user_command_9001.
+
+    CASE sy-ucomm.
+      WHEN 'BACK'.
+        CALL METHOD go_grid->free.
+        CALL METHOD go_cust_container->free.
+        CLEAR: go_grid,go_cust_container.
+        LEAVE TO SCREEN 0.
+      WHEN 'EXIT'.
+        CALL METHOD go_grid->free.
+        CALL METHOD go_cust_container->free.
+        CLEAR: go_grid,go_cust_container.
+        LEAVE TO SCREEN 0.
+      WHEN 'CANCEL'.
+        CALL METHOD go_grid->free.
+        CALL METHOD go_cust_container->free.
+        CLEAR: go_grid,go_cust_container.
+        LEAVE TO SCREEN 0.
+      WHEN OTHERS.
+
+    ENDCASE.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD SEND_EMAIL
+*&---------------------------------------------------------------------*
+* Send Email to the Receipients, with the Output as an Excel attachment
+*----------------------------------------------------------------------*
+  METHOD send_email.
+
+    DATA: lo_send_request   TYPE REF TO cl_bcs,
+          lo_document       TYPE REF TO cl_document_bcs,
+          lo_sender         TYPE REF TO if_sender_bcs,
+          lo_recipient      TYPE REF TO if_recipient_bcs,
+          lt_message_body   TYPE bcsy_text,
+          lv_subject        TYPE so_obj_des,
+          lt_binary_content TYPE solix_tab,
+          lv_size           TYPE so_obj_len,
+          lv_sent_to_all    TYPE os_boolean,
+          lv_email          TYPE adr6-smtp_addr,
+          lv_error          TYPE string.
+
+    TRY.
+        " Create send request
+        lo_send_request = cl_bcs=>create_persistent( ).
+
+        " Set email subject
+        lv_subject = 'IC Non Netting Cash Application Results'(t01).
+
+        " Create email body
+        APPEND 'Please find the IC non netting cash application results in the attachment'(t02) TO lt_message_body.
+        APPEND '' TO lt_message_body.
+        APPEND 'Best Regards'(t03) TO lt_message_body.
+
+        " Create document with body text
+        lo_document = cl_document_bcs=>create_document(
+          i_type    = 'RAW'
+          i_text    = lt_message_body
+          i_subject = lv_subject ).
+
+        " Create Excel attachment
+        create_excel_attachment( CHANGING ct_binary_content = lt_binary_content cv_size = lv_size ).
+
+        " Add Excel attachment to document
+        lo_document->add_attachment(
+          EXPORTING
+            i_attachment_type    = 'XLS'
+            i_attachment_subject = CONV #( gc_filename ) "'IC_Non_Netting_Cash_Application_Results.xls'
+            i_att_content_hex    = lt_binary_content ).
+
+        " Add document to send request
+        lo_send_request->set_document( lo_document ).
+
+        " Set sender (current user's email or default sender)
+*        lo_sender = cl_cam_address_bcs=>create_default_sender( ).
+*        lo_send_request->set_sender( lo_sender ).
+
+        " Add recipients from select-option
+        LOOP AT s_email INTO DATA(ls_email).
+          TRY.
+              lv_email = ls_email-low.
+              lo_recipient = cl_cam_address_bcs=>create_internet_address( lv_email ).
+              lo_send_request->add_recipient( lo_recipient ).
+            CATCH cx_address_bcs INTO DATA(lx_address).
+              MESSAGE lx_address->get_text( ) TYPE 'I'.
+          ENDTRY.
+        ENDLOOP.
+
+        " Check if at least one recipient was added
+        IF lo_send_request->recipients( ) IS INITIAL.
+          MESSAGE 'No valid email recipients found'(m01) TYPE 'E'.
+          RETURN.
+        ENDIF.
+
+        " Send email immediately
+        lo_send_request->set_send_immediately( 'X' ).
+
+        " Send email
+        lv_sent_to_all = lo_send_request->send( ).
+
+        " Commit work to trigger sending
+        COMMIT WORK.
+
+        IF lv_sent_to_all = 'X'.
+          MESSAGE 'Email sent successfully to all recipients'(m02) TYPE 'S'.
+        ELSE.
+          MESSAGE 'Email sent with some errors'(m03) TYPE 'W'.
+        ENDIF.
+
+      CATCH cx_bcs INTO DATA(lx_bcs).
+        lv_error = lx_bcs->get_text( ).
+        MESSAGE lv_error TYPE 'E'.
+    ENDTRY.
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD CREATE_EXCEL_ATTACHMENT
+*&---------------------------------------------------------------------*
+* Prepare the Excel Attachment, by creating Binary Content from the records
+* of GT_OUTPUT table.
+*----------------------------------------------------------------------*
+  METHOD create_excel_attachment.
+
+    DATA: lv_excel_string TYPE string,
+          lt_excel_table  TYPE tt_excel_table,
+          lv_line         TYPE string,
+          lv_xstring      TYPE xstring,
+          lv_output_line  TYPE ty_output.
+
+    prepare_excel_table( EXPORTING it_output = gt_output
+                         IMPORTING et_excel_table = lt_excel_table ).
+
+    " Convert to single string
+    LOOP AT lt_excel_table INTO lv_line.
+      CONCATENATE lv_excel_string lv_line cl_abap_char_utilities=>cr_lf
+        INTO lv_excel_string.
+    ENDLOOP.
+
+    " Convert string to xstring
+    TRY.
+        cl_bcs_convert=>string_to_solix(
+          EXPORTING
+            iv_string   = lv_excel_string
+          IMPORTING
+            et_solix    = ct_binary_content
+            ev_size     = cv_size ).
+      CATCH cx_bcs.
+        " Fallback method if above doesn't work
+        lv_xstring = cl_abap_codepage=>convert_to(
+          source = lv_excel_string
+          codepage = '4110' ).  " UTF-8
+
+        ct_binary_content = cl_bcs_convert=>xstring_to_solix( lv_xstring ).
+        cv_size = xstrlen( lv_xstring ).
+    ENDTRY.
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD PC_FILE_DOWNLOAD
+*&---------------------------------------------------------------------*
+* Download the Excel File with the Records from GT_OUTPUT in user selected
+* Folder / PC Location.
+*----------------------------------------------------------------------*
+  METHOD pc_file_download.
+
+    DATA: lv_filename TYPE string,
+          lt_excel    TYPE tt_excel_table,
+          lv_line     TYPE string,
+          ls_output   TYPE ty_output.  " Your structure type
+
+    " Get filepath from parameter
+    lv_filename = p_path1.
+
+    prepare_excel_table( EXPORTING it_output = gt_output
+                         IMPORTING et_excel_table = lt_excel ).
+
+    " Download to Excel
+    CALL METHOD cl_gui_frontend_services=>gui_download
+      EXPORTING
+        filename                = lv_filename
+        filetype                = 'ASC'
+        write_field_separator   = abap_true
+        confirm_overwrite       = abap_true
+      CHANGING
+        data_tab                = lt_excel
+      EXCEPTIONS
+        file_write_error        = 1
+        no_batch                = 2
+        gui_refuse_filetransfer = 3
+        invalid_type            = 4
+        no_authority            = 5
+        unknown_error           = 6
+        header_not_allowed      = 7
+        separator_not_allowed   = 8
+        filesize_not_allowed    = 9
+        header_too_long         = 10
+        dp_error_create         = 11
+        dp_error_send           = 12
+        dp_error_write          = 13
+        unknown_dp_error        = 14
+        access_denied           = 15
+        dp_out_of_memory        = 16
+        disk_full               = 17
+        dp_timeout              = 18
+        file_not_found          = 19
+        dataprovider_exception  = 20
+        control_flush_error     = 21
+        not_supported_by_gui    = 22
+        error_no_gui            = 23
+        OTHERS                  = 24.
+    IF sy-subrc = 0.
+      MESSAGE 'File downloaded successfully'(m04) TYPE 'S'.
+    ELSE.
+      MESSAGE 'Error downloading file'(m05) TYPE 'E'.
+    ENDIF.
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD APPL_FILE_DOWNLOAD
+*&---------------------------------------------------------------------*
+* Download the File from records of GT_OUTPUT into Selected Application Server Path
+*----------------------------------------------------------------------*
+  METHOD appl_file_download.
+
+    DATA: lv_filename TYPE string,
+          lv_line     TYPE string,
+          ls_output   TYPE ty_output,
+          lv_error    TYPE string.
+
+    CONSTANTS: lc_filename TYPE char40 VALUE 'IC_Non_Netting_Cash_Application_Results'.
+
+    lv_filename = |{ p_path2 }| && |{ lc_filename }| && |{ '_' }| &&
+                  |{ sy-datum }| && |{ '_' }| && |{ sy-uzeit }| && |{ '.TXT' }|.
+
+    "Validate File Path
+    IF lv_filename IS NOT INITIAL.
+      CALL FUNCTION 'FILE_VALIDATE_NAME'
+        EXPORTING
+          logical_filename           = 'ZLZ01'
+        CHANGING
+          physical_filename          = lv_filename
+        EXCEPTIONS
+          logical_filename_not_found = 1
+          validation_failed          = 2
+          OTHERS                     = 3.
+      IF sy-subrc <> 0.
+        MESSAGE ID sy-msgid TYPE sy-msgty NUMBER sy-msgno
+                WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4.
+        RETURN.
+      ENDIF.
+    ENDIF.
+
+    TRY.
+        " Open file for writing
+        OPEN DATASET lv_filename FOR OUTPUT IN TEXT MODE ENCODING DEFAULT.
+
+* Authority to open file Exception
+      CATCH cx_sy_file_authority INTO DATA(lv_excp_file_auth).
+        MESSAGE 'Error opening file on application server'(m06) TYPE 'E'.
+        RETURN.
+* File Open exception
+      CATCH cx_sy_file_open INTO DATA(lv_excp_file_open).
+        MESSAGE 'Error opening file on application server'(m06) TYPE 'E'.
+        RETURN.
+* Too many open files exception
+      CATCH cx_sy_too_many_files INTO DATA(lv_excp_many_files).
+        MESSAGE 'Error opening file on application server'(m06) TYPE 'E'.
+        RETURN.
+      CATCH cx_root INTO DATA(lv_excp_root).
+        MESSAGE 'Error opening file on application server'(m06) TYPE 'E'.
+        RETURN.
+    ENDTRY.
+    IF sy-subrc <> 0.
+      MESSAGE 'Error opening file on application server'(m06) TYPE 'E'.
+      RETURN.
+    ENDIF.
+
+    TRY.
+        DATA: lt_data TYPE tt_excel_table.
+        prepare_excel_table( EXPORTING it_output = gt_output IMPORTING et_excel_table = lt_data ).
+
+        LOOP AT lt_data INTO DATA(ls_data).
+          TRANSFER ls_data TO lv_filename.
+        ENDLOOP.
+
+        " Close file
+        CLOSE DATASET lv_filename.
+
+        IF sy-subrc = 0.
+          MESSAGE |File successfully saved to { lv_filename }| TYPE 'S'.
+        ELSE.
+          MESSAGE 'Error closing file on application server'(m07) TYPE 'E'.
+        ENDIF.
+
+      CATCH cx_root INTO DATA(lx_error).
+        lv_error = lx_error->get_text( ).
+        CLOSE DATASET lv_filename.
+        MESSAGE lv_error TYPE 'E'.
+    ENDTRY.
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD PREPARE_EXCEL_TABLE
+*&---------------------------------------------------------------------*
+* Prepare the Table with data from GT_OUTPUT for File Download / Email Send
+*----------------------------------------------------------------------*
+  METHOD prepare_excel_table.
+
+    DATA: lv_excel_string TYPE string,
+          lt_excel_table  TYPE TABLE OF string,
+          lv_line         TYPE string,
+          lv_xstring      TYPE xstring,
+          lv_output_line  TYPE ty_output,
+          ls_amounts      TYPE ty_amounts.
+
+    " Create Excel header with tab-separated values
+    CONCATENATE 'AP Payment Company Code'(c51)
+                'AP Payment document number'(c01)
+                'AP Payment Year'(c52)
+                'Payment Doc. Type'(c02)
+                'Payment Cross-Comp No'(c59)
+                'No. of Items Paid-AP'(c60)
+                'No. of Items Paid-AR(Unclear)'(c61)
+                'AP Payment Posting Date'(c53)
+                'AP Company Code'(c03)
+                'AP -Trading Partner No.'(c04)
+                'Supplier'(c05)
+                'Run On'(c06)
+                'ID Identification'(c07)
+                'AP Payment-Transaction Crcy'(c08)
+                'AP Payment-Trans. Curr. Amount'(c09)
+                'AP Payment Local Currency'(c10)
+                'AP Payment-Loc. Curr. Amount'(c11)
+                'AP Invoice -Doc. Type'(c12)
+                'AP Invoice-Year'(c13)
+                'AP Invoice-DocumentNo'(c14)
+                'Reference'(c15)
+                'AP Invoice-Transaction Crcy'(c16)
+                'AP Invoice-Trans. Curr. Amount'(c17)
+                'AP Invoice-Loc. Currency'(c18)
+                'AP Invoice-Loc. Curr. Amount'(c19)
+                'AP Invoice-Text'(c20)
+                'AP Invoice-Posting Date'(c21)
+                'AP Invoice-Document Date'(c22)
+                'AR Company Code'(c23)
+                'AR-Trading Partner No.'(c24)
+                'Customer'(c25)
+                'AR Invoice -Doc. Type'(c26)
+                'AR Invoice-Year'(c27)
+                'AR Invoice-DocumentNo'(c28)
+                'AR Invoice-Trans. Currency'(c29)
+                'AR Invoice-Trans. Curr. Amount'(c30)
+                'AR Invoice-Loc. Currency'(c31)
+                'AR Invoice-Loc. Curr. Amount'(c32)
+                'AR Invoice-Clearing CC'(c54)
+                'AR Invoice-Clearing Doc'(c55)
+                'AR Invoice-Clearing Year'(c56)
+                'AR Invoice-Clearing Date'(c57)
+                'AR Invoice-Text'(c33)
+                'EBS Company Code'(c58)
+                'EBS-DocumentNo'(c34)
+                'EBS-Year'(c35)
+                'EBS -Doc. Type'(c36)
+                'EBS-Transaction Crcy'(c37)
+                'EBS-Trans. Curr. Amount'(c38)
+                'EBS-Local Currency'(c39)
+                'EBS-Loc. Curr. Amount'(c40)
+                'EBS-Posting Date'(c41)
+                'EBS-Debit/Credit'(c42)
+                'EBS-Subbank GL in AR CC'(c43)
+                'EBS-Main bank GL in AR CC'(c44)
+                'EBS-Assignment'(c45)
+                'EBS -Text'(c46)
+                'Matching Result'(c47)
+                'Posting Message'(c48)
+      INTO lv_line SEPARATED BY cl_abap_char_utilities=>horizontal_tab.
+    APPEND lv_line TO et_excel_table.
+
+    " Add data rows
+    LOOP AT it_output INTO lv_output_line.
+      WRITE: lv_output_line-apamountintransactioncurrency CURRENCY lv_output_line-aptransactioncurrency
+                                                          TO ls_amounts-apamountintransactioncurrency,
+             lv_output_line-apamountincompanycodecurrency CURRENCY lv_output_line-apcompanycodecurrency
+                                                          TO ls_amounts-apamountincompanycodecurrency,
+             lv_output_line-aramountintransactioncurrency CURRENCY lv_output_line-artransactioncurrency
+                                                          TO ls_amounts-aramountintransactioncurrency,
+             lv_output_line-aramountincompanycodecurrency CURRENCY lv_output_line-arcompanycodecurrency
+                                                          TO ls_amounts-aramountincompanycodecurrency,
+             lv_output_line-pyamountintransactioncurrency CURRENCY lv_output_line-pytransactioncurrency
+                                                          TO ls_amounts-pyamountintransactioncurrency,
+             lv_output_line-pyamountincompanycodecurrency CURRENCY lv_output_line-pycompanycodecurrency
+                                                          TO ls_amounts-pyamountincompanycodecurrency,
+             lv_output_line-ebsamountintransactioncurrency CURRENCY lv_output_line-ebstransactioncurrency
+                                                          TO ls_amounts-ebsamountintransactioncurrency,
+             lv_output_line-ebsamountincompanycodecurrency CURRENCY lv_output_line-ebscompanycodecurrency
+                                                          TO ls_amounts-ebsamountincompanycodecurrency.
+
+      CONCATENATE lv_output_line-paymentccode
+                  lv_output_line-paymentdocument
+                  lv_output_line-paymentfiscalyear
+                  lv_output_line-pyaccountingdocumenttype
+                  lv_output_line-pycrosscompno
+                  lv_output_line-numapinv
+                  lv_output_line-numarinv
+                  lv_output_line-paymentpostingdate
+                  lv_output_line-apcompanycode
+                  lv_output_line-aptradingpartner
+                  lv_output_line-supplier
+                  lv_output_line-runon
+                  lv_output_line-id_identification
+                  lv_output_line-pytransactioncurrency
+                  ls_amounts-pyamountintransactioncurrency
+                  lv_output_line-pycompanycodecurrency
+                  ls_amounts-pyamountincompanycodecurrency
+                  lv_output_line-apaccountingdocumenttype
+                  lv_output_line-apfiscalyear
+                  lv_output_line-apaccountingdocument
+                  lv_output_line-apreference
+                  lv_output_line-aptransactioncurrency
+                  ls_amounts-apamountintransactioncurrency
+                  lv_output_line-apcompanycodecurrency
+                  ls_amounts-apamountincompanycodecurrency
+                  lv_output_line-apdocumentitemtext
+                  lv_output_line-appostingdate
+                  lv_output_line-apdocumentdate
+                  lv_output_line-arcompanycode
+                  lv_output_line-artradingpartner
+                  lv_output_line-customer
+                  lv_output_line-araccountingdocumenttype
+                  lv_output_line-arfiscalyear
+                  lv_output_line-araccountingdocument
+                  lv_output_line-artransactioncurrency
+                  ls_amounts-aramountintransactioncurrency
+                  lv_output_line-arcompanycodecurrency
+                  ls_amounts-aramountincompanycodecurrency
+                  lv_output_line-arclearingccode
+                  lv_output_line-arclearingaccountingdocument
+                  lv_output_line-arclearingdocfiscalyear
+                  lv_output_line-arclearingdate
+                  lv_output_line-ardocumentitemtext
+                  lv_output_line-ebscompanycode
+                  lv_output_line-ebsaccountingdocument
+                  lv_output_line-ebsfiscalyear
+                  lv_output_line-ebsaccountingdocumenttype
+                  lv_output_line-ebstransactioncurrency
+                  ls_amounts-ebsamountintransactioncurrency
+                  lv_output_line-ebscompanycodecurrency
+                  ls_amounts-ebsamountincompanycodecurrency
+                  lv_output_line-ebspostingdate
+                  lv_output_line-ebsdebitcreditcode
+                  lv_output_line-ebsglaccount
+                  lv_output_line-ebsoffsettingaccount
+                  lv_output_line-ebsassignmentreference
+                  lv_output_line-ebsdocumentitemtext
+                  lv_output_line-comments
+                  lv_output_line-cleardoc
+        INTO lv_line SEPARATED BY cl_abap_char_utilities=>horizontal_tab.
+      APPEND lv_line TO et_excel_table.
+    ENDLOOP.
+
+  ENDMETHOD.
+*&---------------------------------------------------------------------*
+*&      METHOD POST_DOCUMENT
+*&---------------------------------------------------------------------*
+* 1. Populate the FTPOST with the Header Data and FTCLEAR Tables with
+*    AP Invoices and EBS Document for respective Customer and GL Account
+* 2. If the Document Posted, then Populate the Message into GT_OUTPUT for
+*    User to display the Number.
+*----------------------------------------------------------------------*
+  METHOD post_document.
+
+    DATA: ls_documentheader TYPE bapiache09,
+          lt_ftpost         TYPE TABLE OF ftpost,
+          lt_ftclear        TYPE TABLE OF ftclear,
+          lt_blntab         TYPE TABLE OF blntab,
+          lt_fttax          TYPE TABLE OF fttax,
+          ls_ftpost         TYPE ftpost,
+          ls_ftclear        TYPE ftclear.
+
+    DATA: lt_opendoc TYPE tt_opendoc,
+          ls_opendoc TYPE ty_opendoc.
+
+    CLEAR: lt_opendoc.
+
+    DATA(lt_output) = VALUE tt_output( FOR ls_output IN ct_output WHERE ( sel = abap_true AND action = abap_true ) ( ls_output ) ).
+
+    SORT lt_output BY paymentdocument arcompanycode customer artransactioncurrency
+                      ebsaccountingdocument ebsglaccount araccountingdocument.
+
+    LOOP AT lt_output INTO DATA(ls_op)
+      GROUP BY ( paymentdocument = ls_op-paymentdocument
+                 arcompanycode = ls_op-arcompanycode
+                 customer = ls_op-customer
+                 artransactioncurrency = ls_op-artransactioncurrency
+                 ebsaccountingdocument = ls_op-ebsaccountingdocument
+                 ebsglaccount = ls_op-ebsglaccount )
+      ASSIGNING FIELD-SYMBOL(<group>).
+
+      ls_opendoc = VALUE #( companycode = <group>-arcompanycode
+                            paymentdocument = <group>-paymentdocument
+                            transactioncurrency = <group>-artransactioncurrency
+                            ebsaccountingdocument = <group>-ebsaccountingdocument
+                            ebsglaccount = <group>-ebsglaccount ).
+
+      LOOP AT GROUP <group> ASSIGNING FIELD-SYMBOL(<row>).
+        ls_opendoc-ebscompanycode = <row>-ebscompanycode.
+        APPEND VALUE #( customer = <row>-customer
+                        accountingdocument = <row>-araccountingdocument ) TO ls_opendoc-ardocs.
+      ENDLOOP.
+
+      APPEND ls_opendoc TO lt_opendoc.
+      CLEAR: ls_opendoc.
+    ENDLOOP.
+
+
+
+    LOOP AT lt_opendoc ASSIGNING FIELD-SYMBOL(<lfs_opendoc>).
+
+      CALL FUNCTION 'POSTING_INTERFACE_START'
+        EXPORTING
+          i_function         = 'C'
+          i_keep             = 'X'
+          i_mode             = 'N'
+          i_update           = 'S'
+          i_user             = sy-uname
+        EXCEPTIONS
+          client_incorrect   = 1
+          function_invalid   = 2
+          group_name_missing = 3
+          mode_invalid       = 4
+          update_invalid     = 5
+          OTHERS             = 6.
+
+      IF sy-subrc NE 0.
+        MESSAGE ID sy-msgid TYPE sy-msgty NUMBER sy-msgno
+                WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4.
+      ENDIF.
+
+      " Populate header information in lt_ftpost from lt_output
+      lt_ftpost = VALUE #(
+        ( stype = 'K' count = '001' fnam = 'BKPF-BLDAT' fval = CONV #( |{ sy-datum DATE = USER }| ) )
+        ( stype = 'K' count = '001' fnam = 'BKPF-BUDAT' fval = CONV #( |{ sy-datum DATE = USER }| ) )
+        ( stype = 'K' count = '001' fnam = 'BKPF-BLART' fval = lc_dz )
+        ( stype = 'K' count = '001' fnam = 'BKPF-BUKRS' fval = CONV #( <lfs_opendoc>-companycode ) )
+        ( stype = 'K' count = '001' fnam = 'BKPF-WAERS' fval = CONV #( <lfs_opendoc>-transactioncurrency ) )
+        ( stype = 'K' count = '001' fnam = 'BKPF-BKTXT' fval = 'IC AR Cash Application'(t04) )
+        ( stype = 'K' count = '001' fnam = 'BKPF-XBLNR' fval = 'IC AR Receipt'(t09) )
+      ).
+
+      " Populate lt_ftclear for each Open AR Invoice Group
+      LOOP AT <lfs_opendoc>-ardocs INTO DATA(ls_ardocs).
+        " Append to ft_clear
+        APPEND VALUE #(
+          agkoa  = lc_d "'D'
+          agbuk  = <lfs_opendoc>-companycode
+          agkon  = ls_ardocs-customer
+          agums = lc_ory
+          xnops  = abap_true "'X'
+          selfd  = 'BELNR'
+          selvon = ls_ardocs-accountingdocument
+          selbis = ls_ardocs-accountingdocument
+        ) TO lt_ftclear.
+
+      ENDLOOP.
+
+      "Now Populate the EBS Bank Document for clearing
+      APPEND VALUE #(
+        agkoa  = lc_s "'S'
+        agbuk  = <lfs_opendoc>-ebscompanycode
+        agkon  = <lfs_opendoc>-ebsglaccount
+        xnops  = abap_true "'X'
+        selfd  = 'BELNR'
+        selvon = <lfs_opendoc>-ebsaccountingdocument
+        selbis = <lfs_opendoc>-ebsaccountingdocument
+      ) TO lt_ftclear.
+
+      CALL FUNCTION 'POSTING_INTERFACE_CLEARING'
+        EXPORTING
+          i_auglv                    = 'UMBUCHNG' "For Transfer Posting
+          i_tcode                    = 'FB05'
+          i_sgfunct                  = 'C'
+        IMPORTING
+          e_msgid                    = sy-msgid
+          e_msgty                    = sy-msgty
+          e_msgno                    = sy-msgno
+          e_msgv1                    = sy-msgv1
+          e_msgv2                    = sy-msgv2
+          e_msgv3                    = sy-msgv3
+          e_msgv4                    = sy-msgv4
+        TABLES
+          t_blntab                   = lt_blntab
+          t_ftclear                  = lt_ftclear
+          t_ftpost                   = lt_ftpost
+          t_fttax                    = lt_fttax
+        EXCEPTIONS
+          clearing_procedure_invalid = 1
+          clearing_procedure_missing = 2
+          table_t041a_empty          = 3
+          transaction_code_invalid   = 4
+          amount_format_error        = 5
+          too_many_line_items        = 6
+          company_code_invalid       = 7
+          screen_not_found           = 8
+          no_authorization           = 9
+          OTHERS                     = 10.
+
+      IF sy-subrc EQ 0.
+        CALL FUNCTION 'POSTING_INTERFACE_END'
+          EXPORTING
+            i_bdcimmed              = abap_true "'X'
+          EXCEPTIONS
+            session_not_processable = 1
+            OTHERS                  = 2.
+
+        IF sy-subrc NE 0.
+          <lfs_opendoc>-msgty = sy-msgty.
+          MESSAGE ID sy-msgid TYPE sy-msgty NUMBER sy-msgno
+                  WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4
+                  INTO <lfs_opendoc>-cleardoc.
+        ELSE.
+          <lfs_opendoc>-msgty = sy-msgty.
+          MESSAGE ID sy-msgid TYPE sy-msgty NUMBER sy-msgno
+            WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4
+              INTO <lfs_opendoc>-cleardoc.
+        ENDIF.
+      ELSE.
+        <lfs_opendoc>-msgty = sy-msgty.
+        MESSAGE ID sy-msgid TYPE sy-msgty NUMBER sy-msgno
+                WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4
+                INTO <lfs_opendoc>-cleardoc.
+      ENDIF.
+
+      CLEAR: lt_ftpost, lt_ftclear, lt_blntab, lt_fttax.
+      CLEAR: ls_ftpost, ls_ftclear.
+
+    ENDLOOP.
+
+    "Now Populate the Message into the Output Table
+    LOOP AT ct_output ASSIGNING FIELD-SYMBOL(<lfs_op>).
+      DATA(ls_doc) = VALUE #(
+          lt_opendoc[ paymentdocument = <lfs_op>-paymentdocument ] OPTIONAL ).
+      IF ls_doc-cleardoc IS NOT INITIAL
+        AND <lfs_op>-sel = abap_true.   "Only Modify the Selected Lines
+        <lfs_op>-cleardoc = ls_doc-cleardoc.
+        <lfs_op>-action = abap_false.
+        <lfs_op>-sel = abap_false.
+        <lfs_op>-cell_style = VALUE #( ( fieldname = 'SEL'
+                                         style = cl_gui_alv_grid=>mc_style_disabled ) ).
+
+        IF ls_doc-msgty = 'S'.
+          APPEND VALUE lvc_s_scol( fname = '' color = VALUE lvc_s_colo( col = 5 int = 0 inv = 0 ) )  "green
+          TO <lfs_op>-cell_color.
+        ELSE.
+          APPEND VALUE lvc_s_scol( fname = '' color = VALUE lvc_s_colo( col = 6 int = 0 inv = 0 ) )  "red
+          TO <lfs_op>-cell_color.
+        ENDIF.
+      ENDIF.
+      CLEAR: ls_doc.
+    ENDLOOP.
+
+
+  ENDMETHOD.
+ENDCLASS.
